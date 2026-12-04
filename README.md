@@ -26,12 +26,12 @@ Testing all implementations on the same hardware (AMD RX 7900 GRE, gfx1100) foll
 
 | Implementation | Description | Minimum Time (ms) | Performance (TFLOPS) | vs rocBLAS |
 |----------------|-------------|-----------|---------------------|-------------|
-| rocBLAS | Baseline | 5.87 | 23.4 | 100.0% |
-| Sebastien K5 | LDS Optimization (HIP C++) | 5.58 | 24.7 | 105.3% |
-| Sebastien K6 | VALU Optimization (ISA) | 4.89 | 28.1 | 120.1% |
-| Sebastien K7 | Loop Unrolling (ISA) | 4.47 | 30.7 | 131.2% |
-| Sebastien K8 | Batched GMem loads (ISA) | 4.04 | 34.0 | 145.4% |
-| **rocm_sgemm** | **HIP C++ Optimized** | **3.87** | **35.6** | **151.8%** |
+| rocBLAS | Baseline | 5.70 | 24.1 | 100.0% |
+| Sebastien K5 | LDS Optimization (HIP C++) | 6.48 | 21.2 | 87.9% |
+| Sebastien K6 | VALU Optimization (ISA) | 4.89 | 28.1 | 116.6% |
+| Sebastien K7 | Loop Unrolling (ISA) | 4.49 | 30.6 | 126.8% |
+| Sebastien K8 | Batched GMem loads (ISA) | 3.92 | 35.1 | 145.4% |
+| **rocm_sgemm** | **HIP C++ Optimized** | **3.87** | **35.5** | **147.0%** |
 
 *Note that average execution times typically provide more realistic performance indicators for practical applications.*
 
@@ -39,12 +39,12 @@ Below are the average execution times by modifying Sebastien's benchmarking meth
 
 | Implementation | Description | Average Time (ms) | Performance (TFLOPS) | vs rocBLAS |
 |----------------|-------------|-----------|---------------------|-------------|
-| rocBLAS | Baseline | 6.93 | 19.8 | 100.0% |
-| Sebastien K5 | LDS Optimization (HIP C++) | 6.05 | 22.7 | 114.6% |
-| Sebastien K6 | VALU Optimization (ISA) | 5.38 | 25.5 | 128.7% |
-| Sebastien K7 | Loop Unrolling (ISA) | 5.14 | 26.7 | 134.7% |
-| Sebastien K8 | Batched GMem loads (ISA) | 4.53 | 30.4 | 153.0% |
-| **rocm_sgemm** | **HIP C++ Optimized** | **4.36** | **31.6** | **159.0%** |
+| rocBLAS | Baseline | 6.77 | 20.3 | 100.0% |
+| Sebastien K5 | LDS Optimization (HIP C++) | 6.82 | 20.1 | 99.2% |
+| Sebastien K6 | VALU Optimization (ISA) | 5.36 | 25.7 | 126.3% |
+| Sebastien K7 | Loop Unrolling (ISA) | 5.09 | 27.0 | 133.0% |
+| Sebastien K8 | Batched GMem loads (ISA) | 4.47 | 30.8 | 151.6% |
+| **rocm_sgemm** | **HIP C++ Optimized** | **4.34** | **31.7** | **156.1%** |
 
 **Key Finding**: `rocm_sgemm` now outperforms even Sebastien's hand-tuned ISA Kernel 8, proving that the perceived "HIP C++ limitation" can be overcome with the right optimization techniques, while maintaining portability across GPU architectures.
 
@@ -57,6 +57,28 @@ Below is a comparison against rocBLAS for different layout permutations and usin
 ![gfx1100 Square Performance](docs/gfx1100_square.png)
 
 ![gfx1151 Square Performance](docs/gfx1151_square.png)
+
+
+### Dependencies (`rmtile` and `salbo`)
+
+- **Tile I/O:** The kernels get their data movement from [rmtile](https://github.com/adelj88/rmtile),
+  fetched at a pinned commit in `cmake/Dependencies.cmake` (override locally with
+  `-DFETCHCONTENT_SOURCE_DIR_RMTILE=/path/to/rmtile`).
+- **Kernel tuning:** `tune.py` uses [SALBO](https://github.com/adelj88/salbo) (SMAC + Laplace-EIC + SAEA),
+  also fetched at a pinned commit in `cmake/Dependencies.cmake` (override locally with
+  `-DFETCHCONTENT_SOURCE_DIR_SALBO=/path/to/salbo`). Requires Python with `numpy` and `scikit-learn`.
+
+rmtile handles the edges, so M, N and K can be any size: they need not be multiples of the tile or
+of the vector width.
+
+### Tests and benchmarks
+
+Correctness and speed are checked separately:
+- **Unit tests** (`test/`, run with `ctest`) compare every result with a CPU reference, for every
+  combination of A, B and C layouts, at sizes from 1x1x1 up to 1024 in a dimension, including sizes that are
+  no multiple of any tile or vector width. Every element must be within 1e-4 of the reference. `test_rocblas`
+  checks the rocBLAS wrapper the benchmarks compare against.
+- **Benchmarks** (`benchmark/`) measure speed only. They rely on the unit tests for correctness.
 
 ## Building the Project
 
@@ -80,7 +102,7 @@ Below is a comparison against rocBLAS for different layout permutations and usin
    ```bash
    mkdir build
    cd build
-   CXX=/opt/rocm/bin/hipcc cmake ..
+   CXX=/opt/rocm/bin/amdclang++ cmake ..
    make
    ```
 
@@ -88,7 +110,8 @@ Below is a comparison against rocBLAS for different layout permutations and usin
 ```bash
 # Assumes you're currently in /build directory
 
-# Unit tests
+# Unit tests: correctness against a CPU reference (every test executable)
+ctest
 ./test/test_float
 
 # Benchmarks (pass custom sizes with --shapes, e.g. M,N,K or square M)
@@ -101,18 +124,13 @@ Below is a comparison against rocBLAS for different layout permutations and usin
 ```
 
 ### Automatic Kernel Tuning
-Finding the absolute best kernel configuration (warps, warp/thread tiles, threads-per-row, block-k, buffering, swizzle, etc.) is tricky. GPU tuning is highly intertwined — changing one parameter often means you have to adjust another for it to stay fast, and running thousands of kernels to see what works best is slow.
+Finding the fastest kernel configuration (warps, warp/thread tiles, threads-per-row, block-k, buffering, swizzle, etc.) is tricky: parameters are tightly coupled and register spills create sharp failure cliffs across the space.
 
-To solve this, `tune.py` uses a **population-free estimation-of-distribution search**. It learns purely from measured benchmark times with no hand-coded performance model: there is no population or working set whose size must be chosen, and the (huge) valid configuration space is never enumerated — candidates are sampled with rejection, so cost scales only with the benchmark budget.
+`tune.py` uses [SALBO](https://github.com/adelj88/salbo) (**Batch SMAC + Laplace-EIC + SAEA**) paired with parallel AOT `amdclang++` compilation and a persistent Google Benchmark runner:
 
-#### **How it works**
-Each step rebuilds everything from the archive of benchmarked configs:
-
-- **Soft weighting**: every config gets a scale-invariant weight `w = (t_min / t)^beta`, so faster configs carry more statistical leverage while slow ones still inform the model.
-- **Linkage estimation from data**: bias-corrected, symmetric-uncertainty-normalized mutual information reveals which parameters are coupled, and they are greedily agglomerated into blocks.
-- **Factored generative model**: `P(x)` is a product of Dirichlet-smoothed weighted joints over those blocks — sampling it respects the learned couplings while still allowing novel-but-plausible combinations.
-- **Expected-Improvement acquisition**: candidates drawn from the model (plus random immigrants) are scored by a random-forest surrogate fit on the whole archive; the argmax EI is the next config benchmarked.
-- **Reproducible results**: one seeded RNG per (size, layout) plus a fixed-seed surrogate makes runs deterministic.
+- **Exact AOT codegen:** Candidates are compiled with `amdclang++ -x hip -c` (the same AOT LTO pipeline used by production builds, avoiding `hipRTC` codegen drift) and extracted to cached `.hsaco` code objects reused across matrix sizes.
+- **Surrogate-guided search + spill learning:** SALBO fits a Random Forest performance surrogate on log runtime and a Laplace-smoothed feasibility classifier (`EIC = EI * P_smooth(feasible)`) on register spills and failures so budget focuses on fast, non-spilling basins.
+- **Phase-separated parallel compile + persistent runner:** Each batch is compiled in parallel across CPU cores before the persistent `./rocm_sgemm/tuner --server` process runs Google Benchmark on an idle CPU (critical on APUs / unified-memory systems; `--async-compile` is available for discrete GPUs) (`--batch-size`, `--jobs`, `--min-time`).
 
 #### **Config file naming**
 Tuned configs are stored per-arch as `gemm_config_<arch>.json` (e.g. `gemm_config_gfx1100.json`). Place these files in `rocm_sgemm/config/` before building.
@@ -184,7 +202,8 @@ Below are benchmark results (in TFLOPs) that compares `rocm_sgemm` against `rocb
 ## Future Plans
 1. Further tuning to get better performance
 2. Explore any possibility of further optimizations
+3. RDNA 4 support: `rmtile` already supports and verifies `gfx12` targets; all that remains for fp32 SGEMM is adding and tuning `gfx12` configs.
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.

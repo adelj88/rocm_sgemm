@@ -182,6 +182,38 @@ TYPED_TEST(GEMMTest, Size256x1024x256)
     this->VerifyGEMM(256, 1024, 256);
 }
 
+// Sizes that are no multiple of any tile or vector: ragged edges in every mode, matrices smaller
+// than a tile, and K below one K step.
+TYPED_TEST(GEMMTest, Size1x1x1)
+{
+    this->VerifyGEMM(1, 1, 1);
+}
+
+TYPED_TEST(GEMMTest, Size17x33x65)
+{
+    this->VerifyGEMM(17, 33, 65);
+}
+
+TYPED_TEST(GEMMTest, Size127x129x31)
+{
+    this->VerifyGEMM(127, 129, 31);
+}
+
+TYPED_TEST(GEMMTest, Size333x197x77)
+{
+    this->VerifyGEMM(333, 197, 77);
+}
+
+TYPED_TEST(GEMMTest, Size64x64x8)
+{
+    this->VerifyGEMM(64, 64, 8);
+}
+
+TYPED_TEST(GEMMTest, Size513x255x129)
+{
+    this->VerifyGEMM(513, 255, 129);
+}
+
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);

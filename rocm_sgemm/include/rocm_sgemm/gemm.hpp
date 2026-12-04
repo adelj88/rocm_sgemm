@@ -25,7 +25,9 @@
 #ifndef ROCM_SGEMM_GEMM_HPP
 #define ROCM_SGEMM_GEMM_HPP
 
-#include "kernel/kernel.hpp"
+#include <hip/hip_runtime.h>
+
+#include "layout.hpp"
 
 namespace rocm_sgemm
 {

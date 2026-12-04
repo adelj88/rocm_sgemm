@@ -25,45 +25,141 @@
 #ifndef ROCM_SGEMM_KERNEL_HPP
 #define ROCM_SGEMM_KERNEL_HPP
 
+#include <rmtile/rmtile.hpp>
+
 #include "common.hpp"
-#include "fragment.hpp"
-#include "load.hpp"
-#include "mapping.hpp"
 
 namespace rocm_sgemm
 {
 
+namespace rti = rmtile;
+
+// Default configuration
+template<m_layout LAYOUT_A, m_layout LAYOUT_B>
+struct wave_config
+{
+    static constexpr int min = 8;
+    static constexpr int max = 16;
+};
+
 /**
- * @brief GEMM kernel with hierarchical tiling: block -> warp -> thread levels.
+ * @brief How a block's threads share its tile of C: warps in a WARPS_M x WARPS_N grid, each
+ * covering WTM x WTN sub-tiles, a warp's lanes in a (32 / THREADS_N) x THREADS_N grid within a
+ * sub-tile, and each lane a TTM x TTN block of it.
+ */
+template<int WARPS_N, int WTM, int WTN, int TTM, int TTN, int THREADS_N>
+class register_blocking
+{
+public:
+    static constexpr int threads_m = warp_size / THREADS_N;
+    static constexpr int sub_m     = TTM * threads_m;
+    static constexpr int sub_n     = TTN * THREADS_N;
+    static constexpr int warp_m    = WTM * sub_m;
+    static constexpr int warp_n    = WTN * sub_n;
+
+    /// Where a thread's first row and column of C are.
+    static constexpr int row_of(int thread)
+    {
+        return (thread / warp_size / WARPS_N) * warp_m + (thread % warp_size / THREADS_N) * TTM;
+    }
+
+    static constexpr int col_of(int thread)
+    {
+        return (thread / warp_size % WARPS_N) * warp_n + (thread % warp_size % THREADS_N) * TTN;
+    }
+};
+
+/// A thread's A operand at one k: TTM rows of each of its WTM sub-tiles.
+template<class BLOCKING, int BLOCK_M, int THREADS, int WTM, int TTM>
+class a_values
+{
+public:
+    using extents_type           = rti::extents<int, BLOCK_M, 1>;
+    static constexpr int threads = THREADS;
+    static constexpr int contig  = rti::axis::row;
+    static constexpr int width   = TTM;
+    static constexpr int runs    = WTM;
+
+    static constexpr rti::coord<2> position(int thread, int run)
+    {
+        return rti::coord<2>{BLOCKING::row_of(thread) + run * BLOCKING::sub_m, 0};
+    }
+};
+
+/// A thread's B operand at one k: TTN columns of each of its WTN sub-tiles.
+template<class BLOCKING, int BLOCK_N, int THREADS, int WTN, int TTN>
+class b_values
+{
+public:
+    using extents_type           = rti::extents<int, 1, BLOCK_N>;
+    static constexpr int threads = THREADS;
+    static constexpr int contig  = rti::axis::col;
+    static constexpr int width   = TTN;
+    static constexpr int runs    = WTN;
+
+    static constexpr rti::coord<2> position(int thread, int run)
+    {
+        return rti::coord<2>{0, BLOCKING::col_of(thread) + run * BLOCKING::sub_n};
+    }
+};
+
+/// A thread's results: for each sub-tile (wm, wn), TTM rows of TTN, one value per run in the
+/// order (wm, wn, tm, tn). Stored one value at a time, as the original kernel does: a vector
+/// store fed straight by the last fold's FMAs lets the compiler sink every FMA to the store and
+/// hold all of that fold's operands live at once.
+template<class BLOCKING, int BLOCK_M, int BLOCK_N, int THREADS, int WTM, int WTN, int TTM, int TTN>
+class c_values
+{
+public:
+    using extents_type           = rti::extents<int, BLOCK_M, BLOCK_N>;
+    static constexpr int threads = THREADS;
+    static constexpr int contig  = rti::axis::col;
+    static constexpr int width   = 1;
+    static constexpr int runs    = WTM * WTN * TTM * TTN;
+
+    // Declared rather than proven over every thread and run, which for a large tile is most of
+    // the compile time: a thread's results are all inside the block tile, and its offsets
+    // between them do not depend on which thread it is.
+    static constexpr int  guaranteed  = runs;
+    static constexpr bool steps_alike = true;
+
+    static constexpr rti::coord<2> position(int thread, int run)
+    {
+        const int wm = run / (WTN * TTM * TTN);
+        const int wn = run / (TTM * TTN) % WTN;
+        const int tm = run / TTN % TTM;
+        const int tn = run % TTN;
+        return rti::coord<2>{BLOCKING::row_of(thread) + wm * BLOCKING::sub_m + tm,
+                             BLOCKING::col_of(thread) + wn * BLOCKING::sub_n + tn};
+    }
+
+    /// The run of value (tm, tn) of sub-tile (wm, wn).
+    static constexpr int run_of(int wm, int wn, int tm, int tn)
+    {
+        return ((wm * WTN + wn) * TTM + tm) * TTN + tn;
+    }
+};
+
+/**
+ * @brief GEMM kernel with hierarchical block/warp/thread tiling and multi-buffered LDS.
  *
- * Computes C = A * B using three-level tiling with double-buffered shared memory.
- * Uses configurable warp tile counts and thread tile sizes.
+ * Both operands are staged K-major, so a thread's operand at each k is one contiguous read. A
+ * source whose own contiguous mode is K is staged by a tiling that holds rows in pairs; the copy
+ * gathers each pair into one store as it transposes. While a K-tile is computed, the next one
+ * streams into registers a piece per k, then lands in the other buffer.
  *
- * Algorithm overview:
- * - Each thread block processes a block_m x block_n tile of the output matrix.
- * - Within each block, warps process smaller warp-level tiles.
- * - Each warp tile is divided into configurable sub-tiles (warp_tile_m_count x warp_tile_n_count).
- * - Individual threads process thread_tile_m x thread_tile_n elements.
- * - Double buffering overlaps computation with memory transfers.
- * - Vectorized loads maximize memory bandwidth utilization.
- *
- * @tparam warps_m            Number of warps along the M dimension.
- * @tparam warps_n            Number of warps along the N dimension.
- * @tparam warp_tile_m_count  Number of sub-tiles per warp in M dimension.
- * @tparam warp_tile_n_count  Number of sub-tiles per warp in N dimension.
- * @tparam thread_tile_m      Elements per thread in M dimension.
- * @tparam thread_tile_n      Elements per thread in N dimension.
- * @tparam threads_n          Threads along N within a warp (threads_m = warp_size / threads_n).
- * @tparam block_k            K-dimension tile size for shared memory blocking.
- * @tparam single_buffer      1 = single-buffered LDS, 0 = double-buffered.
- * @tparam swizzle            Swizzle value for mapping.
- *
- * @param C  Output matrix C pointer.
- * @param A  Input matrix A pointer.
- * @param B  Input matrix B pointer.
- * @param M  Number of rows of matrices C and A.
- * @param N  Number of columns of matrices C and B.
- * @param K  Number of columns of matrix A and rows of matrix B.
+ * @tparam warps_m            Number of warps along the M dimension
+ * @tparam warps_n            Number of warps along the N dimension
+ * @tparam warp_tile_m_count  Sub-tiles per warp in M
+ * @tparam warp_tile_n_count  Sub-tiles per warp in N
+ * @tparam thread_tile_m      Elements per thread in M
+ * @tparam thread_tile_n      Elements per thread in N
+ * @tparam threads_n          Threads along N within a warp (threads_m = warp_size / threads_n)
+ * @tparam block_k            K-dimension tile size for LDS blocking
+ * @tparam single_buffer      1 = single-buffered LDS, 0 = double-buffered
+ * @tparam swizzle            Swizzle value for mapping
+ * @tparam is_aligned         1 when M and N are whole multiples of the block, so C needs no
+ *                            bound test
  */
 template<class T,
          m_layout LAYOUT_C,
@@ -83,360 +179,182 @@ template<class T,
 __device__ __forceinline__ void gemm_impl(
     T* __restrict__ C, const T* __restrict__ A, const T* __restrict__ B, int M, int N, int K)
 {
-    // Thread arrangement within warp
-    constexpr int threads_m = warp_size / threads_n;
+    using blocking = register_blocking<warps_n,
+                                       warp_tile_m_count,
+                                       warp_tile_n_count,
+                                       thread_tile_m,
+                                       thread_tile_n,
+                                       threads_n>;
 
-    // Sub-tile dimensions (elements per warp sub-tile)
-    constexpr int sub_tile_m = thread_tile_m * threads_m;
-    constexpr int sub_tile_n = thread_tile_n * threads_n;
+    constexpr int threads = warps_m * warps_n * warp_size;
+    constexpr int block_m = warps_m * blocking::warp_m;
+    constexpr int block_n = warps_n * blocking::warp_n;
 
-    // Warp tile dimensions
-    constexpr int warp_m = warp_tile_m_count * sub_tile_m;
-    constexpr int warp_n = warp_tile_n_count * sub_tile_n;
+    // Consecutive K rows of a transposed stage would collide on the commit; padding staggers them.
+    constexpr int pad_a = (LAYOUT_A == m_layout::row_major) ? lds_pad : 0;
+    constexpr int pad_b = (LAYOUT_B == m_layout::col_major) ? lds_pad : 0;
 
-    // Block tile is the warp grid times the per-warp tile; block_size follows from the warp count.
-    constexpr int num_warps  = warps_m * warps_n;
-    constexpr int block_m    = warps_m * warp_m;
-    constexpr int block_n    = warps_n * warp_n;
-    constexpr int block_size = num_warps * warp_size;
+    using shape_a = rti::extents<int, block_m, block_k>;
+    using shape_b = rti::extents<int, block_k, block_n>;
+    using lds_a   = rti::layout_padded<shape_a, rti::axis::row, pad_a>;
+    using lds_b   = rti::layout_padded<shape_b, rti::axis::col, pad_b>;
 
-    // Bank-conflict avoidance via fixed LDS padding on the transposed staging cases
-    // (row-major A, col-major B), where consecutive K-rows would otherwise collide on
-    // the commit store. The padded row stride staggers them. Native cases pad 0.
-    constexpr int pad_a    = (LAYOUT_A == m_layout::row_major) ? lds_pad : 0;
-    constexpr int pad_b    = (LAYOUT_B == m_layout::col_major) ? lds_pad : 0;
-    constexpr int stride_a = block_m + pad_a;
-    constexpr int stride_b = block_n + pad_b;
+    // A source contiguous along K is staged by rows in pairs, which the copy gathers as it
+    // transposes into the K-major tile.
+    constexpr int contig_a = contig_mode_of(LAYOUT_A);
+    constexpr int contig_b = contig_mode_of(LAYOUT_B);
+    using scheme_a         = select<contig_a != rti::axis::row, rti::grouped<2>, rti::striped>;
+    using scheme_b         = select<contig_b != rti::axis::col, rti::grouped<2>, rti::striped>;
+    using tiling_a
+        = rti::tile_map<shape_a, threads, rti::along_t<contig_a>, scheme_a, rti::vector_bits<128>>;
+    using tiling_b
+        = rti::tile_map<shape_b, threads, rti::along_t<contig_b>, scheme_b, rti::vector_bits<128>>;
 
-    constexpr int lds_size = (block_k * stride_a) + (block_k * stride_b);
+    using a_map = a_values<blocking, block_m, threads, warp_tile_m_count, thread_tile_m>;
+    using b_map = b_values<blocking, block_n, threads, warp_tile_n_count, thread_tile_n>;
+    using c_map = c_values<blocking,
+                           block_m,
+                           block_n,
+                           threads,
+                           warp_tile_m_count,
+                           warp_tile_n_count,
+                           thread_tile_m,
+                           thread_tile_n>;
 
-    // Single buffering uses one LDS tile instead of the double-buffered pair (half the LDS,
-    // higher occupancy) at the cost of a read-sync-write barrier per K iteration. The next
-    // tile is still staged in registers by prefetch_fragment, so only the LDS commit differs.
     constexpr bool use_single_buffer = (single_buffer != 0);
-    constexpr int  lds_buffers       = use_single_buffer ? 1 : 2;
+    struct a_slot : rti::slot<lds_a, T>
+    {};
+    struct b_slot : rti::slot<lds_b, T>
+    {};
+    using stage = rti::shared_ring<use_single_buffer ? 1 : 2, a_slot, b_slot>;
 
-    // Block coordinates
-    const int grid_m  = (M + block_m - 1) / block_m;
-    const int grid_n  = (N + block_n - 1) / block_n;
-    const int tile_id = blockIdx.x;
+    const auto me = rti::this_workgroup<threads>();
 
-    using mapper = tile_mapper<block_m, block_n, LAYOUT_A, LAYOUT_B, swizzle>;
+    const int           grid_m = (M + block_m - 1) / block_m;
+    const int           grid_n = (N + block_n - 1) / block_n;
+    const rti::coord<2> block
+        = tile_mapper<block_m, block_n, LAYOUT_A, LAYOUT_B, swizzle>::origin_of(
+            me.id(),
+            rti::coord<2>{grid_m, grid_n});
 
-    // Get block coordinates
-    int block_row, block_col;
-    mapper().map_tile(tile_id, grid_m, grid_n, &block_row, &block_col);
+    // K is walked from the top tile down, so the only partial tile is the first one loaded: its
+    // bound check stays out of the steady state, which streams through the interior. Only K is
+    // guarded: rows and columns past M and N feed only results that are never stored.
+    const int top_k = ((K + block_k - 1) / block_k - 1) * block_k;
+    auto      load_a
+        = rti::partition(rti::global_tile(A, M, K, matrix_order<LAYOUT_A>{}, rti::guarded<1>),
+                         tiling_a{},
+                         me,
+                         rti::coord<2>{block[0], top_k},
+                         rti::coord<2>{0, -block_k});
+    auto load_b
+        = rti::partition(rti::global_tile(B, K, N, matrix_order<LAYOUT_B>{}, rti::guarded<0>),
+                         tiling_b{},
+                         me,
+                         rti::coord<2>{top_k, block[1]},
+                         rti::coord<2>{-block_k, 0});
+    auto stream_a = rti::interior(load_a);
+    auto stream_b = rti::interior(load_b);
 
-    // Shared memory allocation
-    __shared__ T lds_mem[lds_buffers * lds_size];
+    __shared__ typename stage::storage lds;
+    auto                               ring = stage::bind(lds);
 
-    // Buffer partitioning. In single-buffer mode the "1" tiles alias the "0" tiles.
-    T* a_tiles_0 = lds_mem;
-    T* a_tiles_1 = use_single_buffer ? a_tiles_0 : (lds_mem + lds_size);
-    T* b_tiles_0 = lds_mem + (block_k * stride_a);
-    T* b_tiles_1 = use_single_buffer ? b_tiles_0 : (lds_mem + lds_size + (block_k * stride_a));
+    auto stage_a = rti::partition(ring(a_slot{}), tiling_a{}, me);
+    auto stage_b = rti::partition(ring(b_slot{}), tiling_b{}, me);
+    auto read_a  = rti::partition(ring(a_slot{}), a_map{}, me);
+    auto read_b  = rti::partition(ring(b_slot{}), b_map{}, me);
 
-    // Thread and warp identification
-    const int tid      = threadIdx.x;
-    const int warp_id  = tid / warp_size;
-    const int lane_id  = tid % warp_size;
-    const int warp_row = warp_id / warps_n;
-    const int warp_col = warp_id % warps_n;
+    rti::register_tile<T, tiling_a> regs_a;
+    rti::register_tile<T, tiling_b> regs_b;
+    rti::register_tile<T, a_map>    a;
+    rti::register_tile<T, b_map>    b;
+    rti::register_tile<T, c_map>    c;
 
-    const int thread_row_in_warp = lane_id / threads_n;
-    const int thread_col_in_warp = lane_id % threads_n;
+    // One K-tile: at each k, stage a piece of the next tile if there is one, read this thread's
+    // operands, and run the FMA burst under raised wave priority.
+    auto fold = [&]<bool prefetch>(rti::constant<prefetch>, auto tile_a, auto tile_b)
+    {
+        rti::static_for<0, block_k>(
+            [&](auto k_tag)
+            {
+                constexpr int k = decltype(k_tag)::value;
+                if constexpr(prefetch)
+                {
+                    rti::copy(stream_a, regs_a, rti::piece<k, block_k>);
+                    rti::copy(stream_b, regs_b, rti::piece<k, block_k>);
+                }
+                rti::copy(read_a(tile_a, rti::shift<0, k>), a);
+                rti::copy(read_b(tile_b, rti::shift<k, 0>), b);
 
-    const int warp_base_row = warp_row * warp_m;
-    const int warp_base_col = warp_col * warp_n;
+                // FMA burst over all warp-tile sub-tiles under raised wave priority, fully unrolled.
+                __builtin_amdgcn_s_setprio(1);
+                rti::static_for<0, warp_tile_m_count * warp_tile_n_count>(
+                    [&](auto i)
+                    {
+                        constexpr int wm = decltype(i)::value / warp_tile_n_count;
+                        constexpr int wn = decltype(i)::value % warp_tile_n_count;
+                        rti::static_for<0, thread_tile_m * thread_tile_n>(
+                            [&](auto j)
+                            {
+                                constexpr int tm  = decltype(j)::value / thread_tile_n;
+                                constexpr int tn  = decltype(j)::value % thread_tile_n;
+                                constexpr int run = c_map::run_of(wm, wn, tm, tn);
+                                c.set(run, 0, c.get(run, 0) + a.get(wm, tm) * b.get(wn, tn));
+                            });
+                    });
+                __builtin_amdgcn_s_setprio(0);
+            });
+    };
 
-    // Register fragments
-    fragment<T, thread_tile_m * thread_tile_n> c_frag[warp_tile_m_count][warp_tile_n_count];
-    fragment<T, thread_tile_m>                 a_frag[warp_tile_m_count];
-    fragment<T, thread_tile_n>                 b_frag[warp_tile_n_count];
-
-    // Loading setup
-    const T* A_base     = A + block_row * ((LAYOUT_A == m_layout::col_major) ? 1 : K);
-    const T* B_base     = B + block_col * ((LAYOUT_B == m_layout::col_major) ? K : 1);
-    const T* A_tile_ptr = A_base;
-    const T* B_tile_ptr = B_base;
-
-    prefetch_fragment<m_input::matrix_a, LAYOUT_A, block_size, block_m, block_k, pad_a, T> pf_a(
-        A,
-        static_cast<unsigned>(M) * static_cast<unsigned>(K));
-    prefetch_fragment<m_input::matrix_b, LAYOUT_B, block_size, block_k, block_n, pad_b, T> pf_b(
-        B,
-        static_cast<unsigned>(K) * static_cast<unsigned>(N));
-
-    // Initial tile loading
-    pf_a.prefetch(A_tile_ptr, M, K, tid);
-    pf_b.prefetch(B_tile_ptr, K, N, tid);
-    pf_a.commit(a_tiles_0, tid);
-    pf_b.commit(b_tiles_0, tid);
-
+    rti::copy(load_a, regs_a);
+    rti::copy(load_b, regs_b);
+    rti::wait(load_a);
+    rti::wait(load_b);
+    rti::copy(regs_a, stage_a(ring(a_slot{})));
+    rti::copy(regs_b, stage_b(ring(b_slot{})));
     __syncthreads();
 
-    // Double buffer pointers
-    T* current_a = a_tiles_0;
-    T* current_b = b_tiles_0;
-    T* next_a    = a_tiles_1;
-    T* next_b    = b_tiles_1;
-
-    const int global_mult_A = block_k * ((LAYOUT_A == m_layout::col_major) ? M : 1);
-    const int global_mult_B = block_k * ((LAYOUT_B == m_layout::col_major) ? 1 : N);
-
-    const int thread_a_base = warp_base_row + thread_row_in_warp * thread_tile_m;
-    const int thread_b_base = warp_base_col + thread_col_in_warp * thread_tile_n;
-
-    // Flattened extents of the two compute loops: warp-tile sub-tiles per warp, and elements per
-    // thread micro-tile. Both iterate in row-major order.
-    constexpr size_t num_combos        = warp_tile_m_count * warp_tile_n_count;
-    constexpr size_t thread_num_combos = thread_tile_m * thread_tile_n;
-
-    // Main computation loop
     for(int k_tile = 0; k_tile < K - block_k; k_tile += block_k)
     {
-        // Prefetch next tiles from global to registers
-        const T* next_A = A_tile_ptr + global_mult_A;
-        const T* next_B = B_tile_ptr + global_mult_B;
-
-        // One k-slice per step: issue the next-tile global prefetch chunk, read all A then all B
-        // fragments from LDS, then run the FMA burst under raised wave priority. The priority
-        // bracket keeps the VALU-heavy burst from being preempted by other waves' memory traffic;
-        // the grouped reads reuse the full a_frag/b_frag arrays and cost no extra registers.
-        [&]<size_t... k_offset_idx>(std::index_sequence<k_offset_idx...>)
-        {
-            (
-                [&]()
-                {
-                    constexpr size_t k_offset = k_offset_idx;
-                    const T*         a_ptr    = current_a + k_offset * stride_a;
-                    const T*         b_ptr    = current_b + k_offset * stride_b;
-
-                    // Next-tile prefetch chunk for this k-slice.
-                    pf_a.template partial_prefetch<k_offset, block_k>(next_A, M, K, tid);
-                    pf_b.template partial_prefetch<k_offset, block_k>(next_B, K, N, tid);
-
-                    // Read all A fragments, then all B fragments, from LDS.
-                    [&]<size_t... wm>(std::index_sequence<wm...>) {
-                        ((load_matrix(a_frag[wm],
-                                      a_ptr + thread_a_base + wm * sub_tile_m,
-                                      block_m,
-                                      block_k)),
-                         ...);
-                    }(std::make_index_sequence<warp_tile_m_count>{});
-                    [&]<size_t... wn>(std::index_sequence<wn...>) {
-                        ((load_matrix(b_frag[wn],
-                                      b_ptr + thread_b_base + wn * sub_tile_n,
-                                      block_k,
-                                      block_n)),
-                         ...);
-                    }(std::make_index_sequence<warp_tile_n_count>{});
-
-                    // FMA burst over all warp-tile sub-tiles under raised wave priority.
-                    __builtin_amdgcn_s_setprio(1);
-                    [&]<size_t... i>(std::index_sequence<i...>)
-                    {
-                        (
-                            [&]()
-                            {
-                                constexpr size_t wm       = i / warp_tile_n_count;
-                                constexpr size_t wn       = i % warp_tile_n_count;
-                                auto&            dest_ref = c_frag[wm][wn].get();
-                                auto&            a_ref    = a_frag[wm].get();
-                                auto&            b_ref    = b_frag[wn].get();
-
-                                [&]<size_t... j>(std::index_sequence<j...>)
-                                {
-                                    (
-                                        [&]()
-                                        {
-                                            constexpr size_t tm     = j / thread_tile_n;
-                                            constexpr size_t tn     = j % thread_tile_n;
-                                            const int        offset = tm * thread_tile_n;
-                                            dest_ref[offset + tn] += a_ref[tm] * b_ref[tn];
-                                        }(),
-                                        ...);
-                                }(std::make_index_sequence<thread_num_combos>{});
-                            }(),
-                            ...);
-                    }(std::make_index_sequence<num_combos>{});
-                    __builtin_amdgcn_s_setprio(0);
-                }(),
-                ...);
-        }(std::make_index_sequence<block_k>{});
-
-        // Advance global tile pointers
-        A_tile_ptr += global_mult_A;
-        B_tile_ptr += global_mult_B;
+        ++stream_a;
+        ++stream_b;
+        fold(rti::constant<true>{}, ring(a_slot{}), ring(b_slot{}));
+        rti::wait(stream_a);
+        rti::wait(stream_b);
 
         if constexpr(use_single_buffer)
         {
-            // Read-sync-write: the commit overwrites the same buffer the compute above just
-            // read, so every load_matrix must retire before the commit stores begin.
-            __syncthreads();
-            pf_a.commit(current_a, tid);
-            pf_b.commit(current_b, tid);
+            // The commit overwrites the buffer just read, so the reads retire first.
             __syncthreads();
         }
-        else
-        {
-            // Double buffer: commit the next tile into the free half while the current half
-            // is still being read, then swap. One barrier suffices.
-            pf_a.commit(next_a, tid);
-            pf_b.commit(next_b, tid);
 
-            T* temp_a = current_a;
-            T* temp_b = current_b;
-            current_a = next_a;
-            current_b = next_b;
-            next_a    = temp_a;
-            next_b    = temp_b;
-
-            __syncthreads();
-        }
+        rti::copy(regs_a, stage_a(ring.next(a_slot{})));
+        rti::copy(regs_b, stage_b(ring.next(b_slot{})));
+        ++ring;
+        __syncthreads();
     }
 
-    // Epilogue for the final K tile — same grouped-read + priority-bracketed burst, no prefetch.
-    [&]<size_t... k_offset_idx>(std::index_sequence<k_offset_idx...>)
+    fold(rti::constant<false>{}, ring(a_slot{}), ring(b_slot{}));
+
+    auto out = rti::partition(rti::global_tile(C, M, N, matrix_order<LAYOUT_C>{}, rti::guarded<>),
+                              c_map{},
+                              me,
+                              block);
+    if constexpr(is_aligned)
     {
-        (
-            [&]()
-            {
-                constexpr size_t k_offset = k_offset_idx;
-                const T*         a_ptr    = current_a + k_offset * stride_a;
-                const T*         b_ptr    = current_b + k_offset * stride_b;
-
-                [&]<size_t... wm>(std::index_sequence<wm...>) {
-                    ((load_matrix(a_frag[wm],
-                                  a_ptr + thread_a_base + wm * sub_tile_m,
-                                  block_m,
-                                  block_k)),
-                     ...);
-                }(std::make_index_sequence<warp_tile_m_count>{});
-                [&]<size_t... wn>(std::index_sequence<wn...>) {
-                    ((load_matrix(b_frag[wn],
-                                  b_ptr + thread_b_base + wn * sub_tile_n,
-                                  block_k,
-                                  block_n)),
-                     ...);
-                }(std::make_index_sequence<warp_tile_n_count>{});
-
-                __builtin_amdgcn_s_setprio(1);
-                [&]<size_t... i>(std::index_sequence<i...>)
-                {
-                    (
-                        [&]()
-                        {
-                            constexpr size_t wm       = i / warp_tile_n_count;
-                            constexpr size_t wn       = i % warp_tile_n_count;
-                            auto&            dest_ref = c_frag[wm][wn].get();
-                            auto&            a_ref    = a_frag[wm].get();
-                            auto&            b_ref    = b_frag[wn].get();
-
-                            [&]<size_t... j>(std::index_sequence<j...>)
-                            {
-                                (
-                                    [&]()
-                                    {
-                                        constexpr size_t tm     = j / thread_tile_n;
-                                        constexpr size_t tn     = j % thread_tile_n;
-                                        const int        offset = tm * thread_tile_n;
-                                        dest_ref[offset + tn] += a_ref[tm] * b_ref[tn];
-                                    }(),
-                                    ...);
-                            }(std::make_index_sequence<thread_num_combos>{});
-                        }(),
-                        ...);
-                }(std::make_index_sequence<num_combos>{});
-                __builtin_amdgcn_s_setprio(0);
-            }(),
-            ...);
-    }(std::make_index_sequence<block_k>{});
-
-    const int row_offset = block_row + warp_base_row + thread_row_in_warp * thread_tile_m;
-    const int col_offset = block_col + warp_base_col + thread_col_in_warp * thread_tile_n;
-
-    [&]<size_t... i>(std::index_sequence<i...>)
+        rti::copy(c, rti::interior(out));
+    }
+    else
     {
-        (
-            [&]()
-            {
-                constexpr size_t wm            = i / warp_tile_n_count;
-                constexpr size_t wn            = i % warp_tile_n_count;
-                constexpr int    tile_row_base = wm * sub_tile_m;
-                constexpr int    tile_col_base = wn * sub_tile_n;
-                auto&            dest_ptr      = c_frag[wm][wn].get();
-
-                [&]<size_t... j>(std::index_sequence<j...>)
-                {
-                    (
-                        [&]()
-                        {
-                            constexpr size_t tm         = j / thread_tile_n;
-                            constexpr size_t tn         = j % thread_tile_n;
-                            constexpr int    offset     = tm * thread_tile_n;
-                            const int        global_row = row_offset + tile_row_base + tm;
-                            const int        global_col = col_offset + tile_col_base + tn;
-
-                            // Aligned tiles sit fully in-bounds, so the per-element bounds branch
-                            // is skipped; ragged tiles keep it to drop the overhanging lanes.
-                            if constexpr(is_aligned)
-                            {
-                                if constexpr(LAYOUT_C == m_layout::col_major)
-                                {
-                                    C[global_col * M + global_row] = dest_ptr[offset + tn];
-                                }
-                                else
-                                {
-                                    C[global_row * N + global_col] = dest_ptr[offset + tn];
-                                }
-                            }
-                            else
-                            {
-                                if(global_row < M && global_col < N)
-                                {
-                                    if constexpr(LAYOUT_C == m_layout::col_major)
-                                    {
-                                        C[global_col * M + global_row] = dest_ptr[offset + tn];
-                                    }
-                                    else
-                                    {
-                                        C[global_row * N + global_col] = dest_ptr[offset + tn];
-                                    }
-                                }
-                            }
-                        }(),
-                        ...);
-                }(std::make_index_sequence<thread_num_combos>{});
-            }(),
-            ...);
-    }(std::make_index_sequence<num_combos>{});
+        rti::copy(c, out);
+    }
 }
 
 /**
  * @brief Functor wrapping the GEMM kernel launch.
  *
- * The __global__ entry point lives on the struct's static run() so its launch_bounds is a
- * fixed compile-time attribute of a named symbol (the generated instantiation files take
- * &kernel_gemm_impl<...>::run). This matches the shipped-library build exactly and avoids the
- * free-function + per-file #define rename scheme.
- *
- * @tparam T Data type of the matrices.
- * @tparam LAYOUT_C Memory layout of C.
- * @tparam LAYOUT_A Memory layout of A.
- * @tparam LAYOUT_B Memory layout of B.
- * @tparam warps_m Number of warps mapped to the M dimension.
- * @tparam warps_n Number of warps mapped to the N dimension.
- * @tparam warp_tile_m_count Number of sub-tiles per warp in the M dimension.
- * @tparam warp_tile_n_count Number of sub-tiles per warp in the N dimension.
- * @tparam thread_tile_m Elements per thread in the M dimension.
- * @tparam thread_tile_n Elements per thread in the N dimension.
- * @tparam threads_n Threads along N within a warp (threads_m = warp_size / threads_n).
- * @tparam block_k K-dimension tile size for shared memory blocking.
- * @tparam single_buffer 1 = single LDS buffer (half LDS, read-sync-write) for higher
- *                       occupancy; 0 = double buffer (software-pipelined).
- * @tparam swizzle Swizzle size for the block mapping.
- * @tparam is_aligned True if the global matrix dimensions are strictly aligned to the block tiles.
+ * The __global__ entry point lives on the struct's static run() so launch_bounds is a fixed
+ * attribute of a named symbol that instantiation files reference as &kernel_gemm_impl<...>::run.
  */
 template<class T,
          m_layout LAYOUT_C,
@@ -453,19 +371,12 @@ template<class T,
          int      single_buffer,
          int      swizzle,
          int      is_aligned>
-struct kernel_gemm_impl
+class kernel_gemm_impl
 {
-    /**
-     * @brief The global entry point for the GEMM kernel.
-     *
-     * @param C Output matrix C pointer.
-     * @param A Input matrix A pointer.
-     * @param B Input matrix B pointer.
-     * @param M Number of rows in matrices A and C.
-     * @param N Number of columns in matrices B and C.
-     * @param K Number of columns in A and rows in B.
-     */
-    __global__ __launch_bounds__(warp_size* warps_m* warps_n) static void run(
+public:
+    using config = wave_config<LAYOUT_A, LAYOUT_B>;
+
+    __global__ __launch_bounds__(warp_size * warps_m * warps_n) static void run(
         T* __restrict__ C, const T* __restrict__ A, const T* __restrict__ B, int M, int N, int K)
     {
         gemm_impl<T,

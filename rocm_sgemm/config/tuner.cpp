@@ -23,13 +23,13 @@
  */
 
 #include <benchmark/benchmark.h>
-#include <fstream>
 #include <hip/hip_runtime.h>
-#include <hip/hiprtc.h>
+#include <chrono>
 #include <iostream>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #define HIP_CHECK(call)                                                                        \
@@ -43,16 +43,8 @@
         }                                                                                      \
     }
 
-#define HIPRTC_CHECK(call)                                                                        \
-    {                                                                                             \
-        hiprtcResult status = call;                                                               \
-        if(status != HIPRTC_SUCCESS)                                                              \
-        {                                                                                         \
-            std::cerr << "HIPRTC error: " #call " failed with error " << static_cast<int>(status) \
-                      << std::endl;                                                               \
-            exit(EXIT_FAILURE);                                                                   \
-        }                                                                                         \
-    }
+namespace
+{
 
 class gpu_timer
 {
@@ -65,16 +57,16 @@ public:
 
     ~gpu_timer()
     {
-        HIP_CHECK(hipEventDestroy(start_));
-        HIP_CHECK(hipEventDestroy(stop_));
+        (void)hipEventDestroy(start_);
+        (void)hipEventDestroy(stop_);
     }
 
-    void start(hipStream_t& stream)
+    void start(hipStream_t stream)
     {
         HIP_CHECK(hipEventRecord(start_, stream));
     }
 
-    float stop(hipStream_t& stream)
+    float stop(hipStream_t stream)
     {
         HIP_CHECK(hipEventRecord(stop_, stream));
         HIP_CHECK(hipEventSynchronize(stop_));
@@ -84,445 +76,439 @@ public:
     }
 
 private:
-    hipEvent_t start_, stop_;
+    hipEvent_t start_;
+    hipEvent_t stop_;
 };
 
-// Global test data structure
-struct test_data
+// Reusable GPU buffers that grow only when a larger (M, N, K) is requested.
+struct reusable_test_data
 {
-    float*      d_A = nullptr;
-    float*      d_B = nullptr;
-    float*      d_C = nullptr;
-    hipStream_t stream;
-    size_t      M, N, K;
+    float*      d_A   = nullptr;
+    float*      d_B   = nullptr;
+    float*      d_C   = nullptr;
+    hipStream_t stream = nullptr;
+    size_t      cap_A = 0;
+    size_t      cap_B = 0;
+    size_t      cap_C = 0;
+    size_t      M     = 0;
+    size_t      N     = 0;
+    size_t      K     = 0;
 
-    test_data(size_t m, size_t n, size_t k) : M(m), N(n), K(k)
+    reusable_test_data()
     {
-        // Initialize random data
-        std::vector<float> h_A(M * K);
-        std::vector<float> h_B(K * N);
+        HIP_CHECK(hipStreamCreate(&stream));
+    }
+
+    ~reusable_test_data()
+    {
+        if(d_A)
+        {
+            (void)hipFree(d_A);
+        }
+        if(d_B)
+        {
+            (void)hipFree(d_B);
+        }
+        if(d_C)
+        {
+            (void)hipFree(d_C);
+        }
+        if(stream)
+        {
+            (void)hipStreamDestroy(stream);
+        }
+    }
+
+    void ensure(size_t m, size_t n, size_t k)
+    {
+        M = m;
+        N = n;
+        K = k;
+        const size_t need_A = m * k;
+        const size_t need_B = k * n;
+        const size_t need_C = m * n;
 
         constexpr float  values[]   = {1.025f, 1.05f, 1.075f, 1.1f, 1.0f};
         constexpr size_t num_values = sizeof(values) / sizeof(values[0]);
 
-        size_t idx = 0;
-        for(size_t i = 0; i < M * K; ++i)
+        if(need_A > cap_A)
         {
-            h_A[i] = values[idx % num_values];
-            idx++;
+            if(d_A)
+            {
+                HIP_CHECK(hipFree(d_A));
+            }
+            std::vector<float> h_A(need_A);
+            for(size_t i = 0; i < need_A; ++i)
+            {
+                h_A[i] = values[i % num_values];
+            }
+            HIP_CHECK(hipMalloc(&d_A, need_A * sizeof(float)));
+            HIP_CHECK(hipMemcpy(d_A, h_A.data(), need_A * sizeof(float), hipMemcpyHostToDevice));
+            cap_A = need_A;
         }
 
-        idx = 0;
-        for(size_t i = 0; i < K * N; ++i)
+        if(need_B > cap_B)
         {
-            h_B[i] = values[idx % num_values];
-            idx++;
+            if(d_B)
+            {
+                HIP_CHECK(hipFree(d_B));
+            }
+            std::vector<float> h_B(need_B);
+            for(size_t i = 0; i < need_B; ++i)
+            {
+                h_B[i] = values[i % num_values];
+            }
+            HIP_CHECK(hipMalloc(&d_B, need_B * sizeof(float)));
+            HIP_CHECK(hipMemcpy(d_B, h_B.data(), need_B * sizeof(float), hipMemcpyHostToDevice));
+            cap_B = need_B;
         }
 
-        // Create stream
-        HIP_CHECK(hipStreamCreate(&stream));
-
-        // Allocate device memory
-        HIP_CHECK(hipMalloc(&d_A, M * K * sizeof(float)));
-        HIP_CHECK(hipMalloc(&d_B, K * N * sizeof(float)));
-        HIP_CHECK(hipMalloc(&d_C, M * N * sizeof(float)));
-
-        // Copy data to device
-        HIP_CHECK(hipMemcpy(d_A, h_A.data(), M * K * sizeof(float), hipMemcpyHostToDevice));
-        HIP_CHECK(hipMemcpy(d_B, h_B.data(), K * N * sizeof(float), hipMemcpyHostToDevice));
-
-        HIP_CHECK(hipDeviceSynchronize());
-    }
-
-    ~test_data()
-    {
-        if(d_A)
+        if(need_C > cap_C)
         {
-            HIP_CHECK(hipFree(d_A));
+            if(d_C)
+            {
+                HIP_CHECK(hipFree(d_C));
+            }
+            HIP_CHECK(hipMalloc(&d_C, need_C * sizeof(float)));
+            cap_C = need_C;
         }
-
-        if(d_B)
-        {
-            HIP_CHECK(hipFree(d_B));
-        }
-
-        if(d_C)
-        {
-            HIP_CHECK(hipFree(d_C));
-        }
-
-        HIP_CHECK(hipStreamDestroy(stream));
     }
 };
 
-// Configuration parameters (generators; block dimensions are derived on demand).
-struct config_params
+struct cached_kernel
 {
-    int         warps_m;
-    int         warps_n;
-    int         warp_tile_m_count;
-    int         warp_tile_n_count;
-    int         thread_tile_m;
-    int         thread_tile_n;
-    int         threads_n;
-    int         block_k;
-    int         single_buffer;
-    int         swizzle;
-    int         layout_a; // 0=row_major, 1=col_major
-    int         layout_b; // 0=row_major, 1=col_major
-    int         layout_c; // 0=row_major, 1=col_major
-    std::string gpu_arch;
-
-    // Block tile derived from the generators, matching the kernel's compile-time derivation.
-    static constexpr int wave_size = 32;
-    int                  threads_m() const
-    {
-        return wave_size / threads_n;
-    }
-    int block_m() const
-    {
-        return warps_m * warp_tile_m_count * thread_tile_m * threads_m();
-    }
-    int block_n() const
-    {
-        return warps_n * warp_tile_n_count * thread_tile_n * threads_n;
-    }
-    int block_size() const
-    {
-        return warps_m * warps_n * wave_size;
-    }
+    hipModule_t   module        = nullptr;
+    hipFunction_t func          = nullptr;
+    int           private_bytes = 0;
 };
 
-// Global test data and config
-std::unique_ptr<test_data> g_test_data;
-config_params              g_config;
-hipModule_t                g_module      = nullptr;
-hipFunction_t              g_kernel_func = nullptr;
-
-// Generate kernel source code for specific configuration
-std::string generate_kernel_source(const config_params& config, size_t M, size_t N)
+class capture_reporter : public benchmark::BenchmarkReporter
 {
-    std::stringstream kernel_source;
-
-    // Calculate alignment on host side
-    bool is_aligned = (M % config.block_m() == 0 && N % config.block_n() == 0);
-
-    kernel_source << R"(
-#define std __hip_internal
-#include <kernel/kernel.hpp>
-
-namespace rocm_sgemm
-{
-
-template struct kernel_gemm_impl<float, )"
-                  << (config.layout_c == 0 ? "m_layout::row_major" : "m_layout::col_major") << ", "
-                  << (config.layout_a == 0 ? "m_layout::row_major" : "m_layout::col_major") << ", "
-                  << (config.layout_b == 0 ? "m_layout::row_major" : "m_layout::col_major") << ", "
-                  << config.warps_m << ", " << config.warps_n << ", " << config.warp_tile_m_count
-                  << ", " << config.warp_tile_n_count << ", " << config.thread_tile_m << ", "
-                  << config.thread_tile_n << ", " << config.threads_n << ", " << config.block_k
-                  << ", " << config.single_buffer << ", " << config.swizzle << ", "
-                  << (is_aligned ? "1" : "0") << ">;\n\n";
-
-    kernel_source << "} // namespace rocm_sgemm\n";
-
-    return kernel_source.str();
-}
-
-// Read header file contents
-std::string read_header_file(const std::string& filepath)
-{
-    std::ifstream file(filepath);
-    if(!file.is_open())
+public:
+    bool ReportContext(const Context&) override
     {
-        std::cerr << "Failed to open header file: " << filepath << std::endl;
-        return "";
+        return true;
     }
 
-    std::stringstream buffer;
-    buffer << file.rdbuf();
-    return buffer.str();
-}
-
-// Compile kernel using hipRTC
-bool compile_kernel(const config_params& config, size_t M, size_t N)
-{
-    // Clean up previous module if exists
-    if(g_module)
+    void ReportRuns(const std::vector<Run>& reports) override
     {
-        HIP_CHECK(hipModuleUnload(g_module));
-        g_module      = nullptr;
-        g_kernel_func = nullptr;
-    }
-
-    // Calculate alignment for this specific problem size
-    bool is_aligned = (M % config.block_m() == 0 && N % config.block_n() == 0);
-
-    // Generate kernel source with calculated alignment
-    std::string kernel_source = generate_kernel_source(config, M, N);
-
-    // Read required headers
-    std::vector<std::string> header_sources;
-    std::vector<const char*> header_names;
-    std::vector<const char*> header_contents;
-
-    // Add required headers - adjust paths as needed
-    std::string include_dir = PROJECT_SOURCE_DIR "/include/rocm_sgemm";
-
-    std::vector<std::string> required_headers = {include_dir + "/kernel/kernel.hpp",
-                                                 include_dir + "/kernel/common.hpp",
-                                                 include_dir + "/kernel/fragment.hpp",
-                                                 include_dir + "/kernel/load.hpp",
-                                                 include_dir + "/kernel/mapping.hpp"};
-
-    std::vector<std::string> header_name_strings = {"kernel/kernel.hpp",
-                                                    "kernel/common.hpp",
-                                                    "kernel/fragment.hpp",
-                                                    "kernel/load.hpp",
-                                                    "kernel/mapping.hpp"};
-
-    // Read all header files
-    for(size_t i = 0; i < required_headers.size(); ++i)
-    {
-        std::string content = read_header_file(required_headers[i]);
-        if(content.empty())
+        for(const auto& r : reports)
         {
-            std::cerr << "Failed to read header: " << required_headers[i] << std::endl;
-            return false;
+            if(r.skipped)
+            {
+                error_occurred = true;
+                continue;
+            }
+            if(!r.report_big_o && !r.report_rms)
+            {
+                last_ms = r.GetAdjustedRealTime();
+                has_run = true;
+            }
         }
-        header_sources.push_back(content);
     }
 
-    // Prepare header arrays for hipRTC
-    for(size_t i = 0; i < header_sources.size(); ++i)
-    {
-        header_contents.push_back(header_sources[i].c_str());
-        header_names.push_back(header_name_strings[i].c_str());
-    }
+    double last_ms        = 0.0;
+    bool   has_run        = false;
+    bool   error_occurred = false;
+};
 
-    // Create hipRTC program with headers
-    hiprtcProgram prog;
-    HIPRTC_CHECK(hiprtcCreateProgram(&prog,
-                                     kernel_source.c_str(),
-                                     "dynamic_kernel.hip",
-                                     header_contents.size(),
-                                     header_contents.data(),
-                                     header_names.data()));
+reusable_test_data* g_data       = nullptr;
+hipFunction_t       g_func       = nullptr;
+unsigned int        g_grid_x     = 1;
+unsigned int        g_block_size = 32;
+bool                                  g_has_last_bench = false;
+std::chrono::steady_clock::time_point g_last_bench_end{};
 
-    // Build the kernel name expression: kernel_gemm_impl<...>::run
-    std::stringstream kernel_name_ss;
-    kernel_name_ss << "rocm_sgemm::kernel_gemm_impl<float, "
-                   << (config.layout_c == 0 ? "rocm_sgemm::m_layout::row_major"
-                                            : "rocm_sgemm::m_layout::col_major")
-                   << ", "
-                   << (config.layout_a == 0 ? "rocm_sgemm::m_layout::row_major"
-                                            : "rocm_sgemm::m_layout::col_major")
-                   << ", "
-                   << (config.layout_b == 0 ? "rocm_sgemm::m_layout::row_major"
-                                            : "rocm_sgemm::m_layout::col_major")
-                   << ", " << config.warps_m << ", " << config.warps_n << ", "
-                   << config.warp_tile_m_count << ", " << config.warp_tile_n_count << ", "
-                   << config.thread_tile_m << ", " << config.thread_tile_n << ", "
-                   << config.threads_n << ", " << config.block_k << ", " << config.single_buffer
-                   << ", " << config.swizzle << ", " << (is_aligned ? "1" : "0") << ">::run";
-
-    std::string kernel_name = kernel_name_ss.str();
-
-    // Add name expression BEFORE compilation
-    HIPRTC_CHECK(hiprtcAddNameExpression(prog, kernel_name.c_str()));
-
-    std::string rocm_path    = std::string(ROCM_INCLUDE_DIR);
-    std::string rocm_include = "-I" + rocm_path + "/include";
-
-    // Set compilation options
-    std::vector<const char*> options = {"-O3",
-                                        "-ffast-math",
-                                        "-mcumode",
-                                        "-std=c++20",
-                                        config.gpu_arch.c_str(),
-                                        rocm_include.c_str()};
-
-    // Compile the program
-    hiprtcResult compile_result = hiprtcCompileProgram(prog, options.size(), options.data());
-
-    // Check for compilation errors
-    if(compile_result != HIPRTC_SUCCESS)
-    {
-        size_t log_size;
-        HIPRTC_CHECK(hiprtcGetProgramLogSize(prog, &log_size));
-
-        if(log_size > 1)
-        {
-            std::vector<char> log(log_size);
-            HIPRTC_CHECK(hiprtcGetProgramLog(prog, log.data()));
-            std::cerr << "Compilation failed:\n" << log.data() << std::endl;
-        }
-
-        HIPRTC_CHECK(hiprtcDestroyProgram(&prog));
-        return false;
-    }
-
-    // Get the mangled name of the kernel AFTER compilation
-    const char*  lowered_name_ptr = nullptr;
-    hiprtcResult name_result = hiprtcGetLoweredName(prog, kernel_name.c_str(), &lowered_name_ptr);
-
-    std::string mangled_name;
-    if(name_result == HIPRTC_SUCCESS && lowered_name_ptr != nullptr)
-    {
-        mangled_name = std::string(lowered_name_ptr);
-    }
-    else
-    {
-        std::cerr << "Failed to get mangled name, trying original name" << std::endl;
-        mangled_name = kernel_name;
-    }
-
-    // Get compiled code
-    size_t code_size;
-    HIPRTC_CHECK(hiprtcGetCodeSize(prog, &code_size));
-
-    std::vector<char> code(code_size);
-    HIPRTC_CHECK(hiprtcGetCode(prog, code.data()));
-
-    // Clean up program BEFORE loading module
-    HIPRTC_CHECK(hiprtcDestroyProgram(&prog));
-
-    // Load module
-    HIP_CHECK(hipModuleLoadData(&g_module, code.data()));
-
-    // Get kernel function using the mangled name
-    HIP_CHECK(hipModuleGetFunction(&g_kernel_func, g_module, mangled_name.c_str()));
-
-    return true;
-}
-
-// Benchmark function for the dynamically compiled kernel
 void run_kernel_benchmark(benchmark::State& state)
 {
-    if(!g_test_data || !g_kernel_func)
+    if(!g_data || !g_func)
     {
         state.SkipWithError("Test data or kernel not initialized");
         return;
     }
 
-    const size_t M = g_test_data->M;
-    const size_t N = g_test_data->N;
-    const size_t K = g_test_data->K;
+    int m = static_cast<int>(g_data->M);
+    int n = static_cast<int>(g_data->N);
+    int k = static_cast<int>(g_data->K);
 
-    // Calculate grid dimensions
-    const int grid_m = (M + g_config.block_m() - 1) / g_config.block_m();
-    const int grid_n = (N + g_config.block_n() - 1) / g_config.block_n();
+    void* args[] = {&g_data->d_C, &g_data->d_A, &g_data->d_B, &m, &n, &k};
 
-    dim3 grid_dim(grid_n * grid_m);
-    dim3 block_dim(g_config.block_size());
+    // After CPU compile pauses (>=100 ms idle), wake GPU boost clocks (~300 ms steady-state) before timing
+    // so the first kernel of each batch is not measured while clocks ramp from idle P-state.
+    auto now = std::chrono::steady_clock::now();
+    bool need_clock_wake
+        = !g_has_last_bench
+          || std::chrono::duration_cast<std::chrono::milliseconds>(now - g_last_bench_end).count()
+                 >= 100;
+    if(need_clock_wake)
+    {
+        auto wake_start = std::chrono::steady_clock::now();
+        for(int chunk = 0; chunk < 2000; ++chunk)
+        {
+            for(int k = 0; k < 4; ++k)
+            {
+                hipError_t w_err = hipModuleLaunchKernel(
+                    g_func, g_grid_x, 1, 1, g_block_size, 1, 1, 0, g_data->stream, args, nullptr);
+                if(w_err != hipSuccess)
+                {
+                    state.SkipWithError(hipGetErrorString(w_err));
+                    return;
+                }
+            }
+            if(hipStreamSynchronize(g_data->stream) != hipSuccess)
+            {
+                state.SkipWithError("Warmup sync failed");
+                return;
+            }
+            auto wake_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - wake_start)
+                               .count();
+            if(wake_ms >= 300)
+            {
+                break;
+            }
+        }
+    }
+    else
+    {
+        for(int w = 0; w < 2; ++w)
+        {
+            hipError_t w_err = hipModuleLaunchKernel(
+                g_func, g_grid_x, 1, 1, g_block_size, 1, 1, 0, g_data->stream, args, nullptr);
+            if(w_err != hipSuccess)
+            {
+                state.SkipWithError(hipGetErrorString(w_err));
+                return;
+            }
+        }
+        if(hipStreamSynchronize(g_data->stream) != hipSuccess)
+        {
+            state.SkipWithError("Warmup sync failed");
+            return;
+        }
+    }
 
     gpu_timer timer;
-
-    void* args[] = {&g_test_data->d_C,
-                    &g_test_data->d_A,
-                    &g_test_data->d_B,
-                    const_cast<int*>(reinterpret_cast<const int*>(&M)),
-                    const_cast<int*>(reinterpret_cast<const int*>(&N)),
-                    const_cast<int*>(reinterpret_cast<const int*>(&K))};
-
-    // Benchmark loop
     for(auto _ : state)
     {
-        timer.start(g_test_data->stream);
+        timer.start(g_data->stream);
 
-        HIP_CHECK(hipModuleLaunchKernel(g_kernel_func,
-                                        grid_dim.x,
-                                        grid_dim.y,
-                                        grid_dim.z,
-                                        block_dim.x,
-                                        block_dim.y,
-                                        block_dim.z,
-                                        0,
-                                        g_test_data->stream,
-                                        args,
-                                        nullptr));
-        HIP_CHECK(hipPeekAtLastError());
+        hipError_t launch_err = hipModuleLaunchKernel(g_func,
+                                                      g_grid_x,
+                                                      1,
+                                                      1,
+                                                      g_block_size,
+                                                      1,
+                                                      1,
+                                                      0,
+                                                      g_data->stream,
+                                                      args,
+                                                      nullptr);
+        if(launch_err != hipSuccess)
+        {
+            state.SkipWithError(hipGetErrorString(launch_err));
+            return;
+        }
+        hipError_t peek_err = hipPeekAtLastError();
+        if(peek_err != hipSuccess)
+        {
+            state.SkipWithError(hipGetErrorString(peek_err));
+            return;
+        }
 
-        double elapsed_time = timer.stop(g_test_data->stream);
-
-        double seconds = elapsed_time / 1000.0;
-        state.SetIterationTime(seconds);
+        double elapsed_ms = timer.stop(g_data->stream);
+        state.SetIterationTime(elapsed_ms / 1000.0);
     }
+    g_last_bench_end = std::chrono::steady_clock::now();
+    g_has_last_bench = true;
     HIP_CHECK(hipDeviceSynchronize());
 }
 
+bool load_or_get_kernel(const std::string&                             hsaco_path,
+                        const std::string&                             symbol,
+                        std::unordered_map<std::string, cached_kernel>& cache,
+                        cached_kernel&                                 out)
+{
+    const std::string key = hsaco_path + "|" + symbol;
+    auto              it  = cache.find(key);
+    if(it != cache.end())
+    {
+        out = it->second;
+        return true;
+    }
+
+    cached_kernel ck{};
+    if(hipModuleLoad(&ck.module, hsaco_path.c_str()) != hipSuccess)
+    {
+        return false;
+    }
+    if(hipModuleGetFunction(&ck.func, ck.module, symbol.c_str()) != hipSuccess)
+    {
+        (void)hipModuleUnload(ck.module);
+        return false;
+    }
+    if(hipFuncGetAttribute(&ck.private_bytes, HIP_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, ck.func)
+       != hipSuccess)
+    {
+        (void)hipModuleUnload(ck.module);
+        return false;
+    }
+    cache[key] = ck;
+    out        = ck;
+    return true;
+}
+
+void unload_all(std::unordered_map<std::string, cached_kernel>& cache)
+{
+    for(auto& kv : cache)
+    {
+        if(kv.second.module)
+        {
+            (void)hipModuleUnload(kv.second.module);
+        }
+    }
+    cache.clear();
+}
+
+} // namespace
+
 int main(int argc, char* argv[])
 {
-    if(argc != 18)
+    if(argc >= 2 && std::string(argv[1]) == "--paths")
     {
-        std::cerr << "Usage: " << argv[0]
-                  << " M N K warps_m warps_n warp_tile_m_count warp_tile_n_count "
-                     "thread_tile_m thread_tile_n threads_n block_k single_buffer swizzle "
-                     "layout_a layout_b layout_c gpu_arch"
-                  << std::endl;
-        std::cerr << "Example: " << argv[0] << " 4096 4096 4096 4 1 4 4 2 4 8 8 0 8 0 0 0 gfx1100"
-                  << std::endl;
-        return 1;
+        std::cout << "{\"project_source_dir\":\"" << PROJECT_SOURCE_DIR
+                  << "\",\"rmtile_include_dir\":\"" << RMTILE_INCLUDE_DIR
+                  << "\",\"rocm_include_dir\":\"" << ROCM_INCLUDE_DIR << "\"}" << std::endl;
+        return 0;
     }
 
-    // Parse command line arguments
-    size_t M = std::atol(argv[1]);
-    size_t N = std::atol(argv[2]);
-    size_t K = std::atol(argv[3]);
-
-    g_config.warps_m           = std::atoi(argv[4]);
-    g_config.warps_n           = std::atoi(argv[5]);
-    g_config.warp_tile_m_count = std::atoi(argv[6]);
-    g_config.warp_tile_n_count = std::atoi(argv[7]);
-    g_config.thread_tile_m     = std::atoi(argv[8]);
-    g_config.thread_tile_n     = std::atoi(argv[9]);
-    g_config.threads_n         = std::atoi(argv[10]);
-    g_config.block_k           = std::atoi(argv[11]);
-    g_config.single_buffer     = std::atoi(argv[12]);
-    g_config.swizzle           = std::atoi(argv[13]);
-    g_config.layout_a          = std::atoi(argv[14]);
-    g_config.layout_b          = std::atoi(argv[15]);
-    g_config.layout_c          = std::atoi(argv[16]);
-    std::string tmp            = argv[17];
-    g_config.gpu_arch          = "--offload-arch=" + tmp;
-
-    // Initialize test data
-    g_test_data = std::make_unique<test_data>(M, N, K);
-
-    // Compile kernel with hipRTC
-    if(!compile_kernel(g_config, M, N))
+    if(argc >= 2 && std::string(argv[1]) == "--server")
     {
-        std::cerr << "Failed to compile kernel" << std::endl;
-        return 1;
+        int   bm_argc = 1;
+        char* bm_argv[] = {argv[0]};
+        benchmark::Initialize(&bm_argc, bm_argv);
+
+        reusable_test_data                             data;
+        std::unordered_map<std::string, cached_kernel> cache;
+        g_data = &data;
+
+        std::string line;
+        while(std::getline(std::cin, line))
+        {
+            if(line.empty())
+            {
+                continue;
+            }
+            std::istringstream iss(line);
+            std::string        cmd;
+            iss >> cmd;
+            if(cmd == "QUIT")
+            {
+                break;
+            }
+            if(cmd != "BENCH")
+            {
+                std::cout << "ERR unknown_command" << std::endl;
+                continue;
+            }
+
+            std::string  hsaco_path;
+            std::string  symbol;
+            size_t       m = 0, n = 0, k = 0;
+            unsigned int grid_x = 0, block_size = 0;
+            if(!(iss >> hsaco_path >> symbol >> m >> n >> k >> grid_x >> block_size))
+            {
+                std::cout << "ERR bad_args" << std::endl;
+                continue;
+            }
+            double min_time_s = 0.0;
+            iss >> min_time_s;
+
+            cached_kernel ck{};
+            if(!load_or_get_kernel(hsaco_path, symbol, cache, ck))
+            {
+                std::cout << "ERR load_failed" << std::endl;
+                continue;
+            }
+            if(ck.private_bytes > 0)
+            {
+                std::cout << "SPILL " << ck.private_bytes << std::endl;
+                continue;
+            }
+
+            data.ensure(m, n, k);
+            g_func       = ck.func;
+            g_grid_x     = grid_x;
+            g_block_size = block_size;
+
+            benchmark::ClearRegisteredBenchmarks();
+            auto* bm = benchmark::RegisterBenchmark("dynamic_kernel", run_kernel_benchmark)
+                           ->UseManualTime()
+                           ->Unit(benchmark::kMillisecond)
+                           ->Repetitions(1)
+                           ->ReportAggregatesOnly(true);
+            if(min_time_s > 0.0)
+            {
+                bm->MinTime(min_time_s);
+            }
+
+            capture_reporter reporter;
+            benchmark::RunSpecifiedBenchmarks(&reporter);
+
+            if(reporter.error_occurred || !reporter.has_run || reporter.last_ms <= 0.0)
+            {
+                std::cout << "ERR bench_failed" << std::endl;
+            }
+            else
+            {
+                std::cout << "OK " << reporter.last_ms << std::endl;
+            }
+        }
+
+        unload_all(cache);
+        g_data = nullptr;
+        return 0;
     }
 
-    std::cout << "Successfully compiled kernel for config: " << g_config.warps_m << ","
-              << g_config.warps_n << "," << g_config.warp_tile_m_count << ","
-              << g_config.warp_tile_n_count << "," << g_config.thread_tile_m << ","
-              << g_config.thread_tile_n << "," << g_config.threads_n << "," << g_config.block_k
-              << "," << g_config.single_buffer << "," << g_config.swizzle << ","
-              << g_config.layout_a << "," << g_config.layout_b << "," << g_config.layout_c
-              << std::endl;
-
-    // Initialize benchmark
-    benchmark::Initialize(&argc, argv);
-
-    // Register the benchmark
-    benchmark::RegisterBenchmark("dynamic_kernel", run_kernel_benchmark)
-        ->UseManualTime()
-        ->Unit(benchmark::kMillisecond)
-        ->Repetitions(1) // Repeat 5 times
-        ->ReportAggregatesOnly(true);
-
-    // Run benchmark
-    benchmark::RunSpecifiedBenchmarks();
-
-    // Clean up
-    if(g_module)
+    // Single-shot mode: ./tuner --hsaco <path> <symbol> <M> <N> <K> <grid_x> <block_size>
+    if(argc == 9 && std::string(argv[1]) == "--hsaco")
     {
-        HIP_CHECK(hipModuleUnload(g_module));
-    }
-    g_test_data.reset();
+        reusable_test_data                             data;
+        std::unordered_map<std::string, cached_kernel> cache;
+        cached_kernel                                  ck{};
+        if(!load_or_get_kernel(argv[2], argv[3], cache, ck))
+        {
+            std::cerr << "Failed to load hsaco/symbol" << std::endl;
+            return 1;
+        }
+        if(ck.private_bytes > 0)
+        {
+            std::cerr << "scratch: " << ck.private_bytes << " bytes per lane" << std::endl;
+            unload_all(cache);
+            return 3;
+        }
+        data.ensure(std::stoull(argv[4]), std::stoull(argv[5]), std::stoull(argv[6]));
+        g_data       = &data;
+        g_func       = ck.func;
+        g_grid_x     = static_cast<unsigned int>(std::stoul(argv[7]));
+        g_block_size = static_cast<unsigned int>(std::stoul(argv[8]));
 
-    return 0;
+        int   bm_argc = 1;
+        char* bm_argv[] = {argv[0]};
+        benchmark::Initialize(&bm_argc, bm_argv);
+        benchmark::RegisterBenchmark("dynamic_kernel", run_kernel_benchmark)
+            ->UseManualTime()
+            ->Unit(benchmark::kMillisecond)
+            ->Repetitions(1)
+            ->ReportAggregatesOnly(true);
+        benchmark::RunSpecifiedBenchmarks();
+        unload_all(cache);
+        return 0;
+    }
+
+    std::cerr << "Usage:\n"
+              << "  " << argv[0] << " --paths\n"
+              << "  " << argv[0] << " --server\n"
+              << "  " << argv[0] << " --hsaco <hsaco> <symbol> M N K grid_x block_size\n";
+    return 1;
 }

@@ -62,14 +62,18 @@ foreach(GPU_TARGET ${SGEMM_GPU_TARGETS})
         ${CMAKE_CURRENT_BINARY_DIR}/include_${GPU_TARGET}
     )
 
-    target_link_libraries(${ARCH_LIB} PUBLIC ${HIP_LIBRARIES})
+    target_link_libraries(${ARCH_LIB} PUBLIC ${HIP_LIBRARIES} rmtile::rmtile)
 
     target_compile_options(${ARCH_LIB} PRIVATE
         --offload-arch=${GPU_TARGET}
         -O3
         -ffast-math
         -mcumode
+        -Wall
+        -Wextra
     )
+
+    set_target_properties(${ARCH_LIB} PROPERTIES COMPILE_WARNING_AS_ERROR ON)
 
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
         ${ARCH_GEN_KERNEL}/kernel_sources.txt)
@@ -88,17 +92,20 @@ target_compile_definitions(rocm_sgemm_loader INTERFACE
     ROCM_SGEMM_LIB_DIR="${CMAKE_CURRENT_BINARY_DIR}"
 )
 
-# Tuner (hipRTC JIT harness). Uses the first target's config for its default arch.
+# Tuner (persistent Google Benchmark runner for amdclang++ .hsaco). Uses the first target's config for its default arch.
 add_executable(tuner config/tuner.cpp)
 target_include_directories(tuner PUBLIC
     ${HIP_INCLUDE_DIRS}
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
-target_link_libraries(tuner PUBLIC ${HIP_LIBRARIES} hiprtc benchmark::benchmark)
+target_link_libraries(tuner PUBLIC ${HIP_LIBRARIES} benchmark::benchmark
+    rmtile::rmtile)
 target_link_directories(tuner PRIVATE ${ROCM_ROOT}/lib)
 target_compile_definitions(tuner PRIVATE
     PROJECT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    RMTILE_INCLUDE_DIR="${RMTILE_INCLUDE_DIR}"
     ROCM_INCLUDE_DIR="${ROCM_ROOT}"
+    SALBO_SRC_DIR="${salbo_SOURCE_DIR}/src"
 )
 
 configure_file(

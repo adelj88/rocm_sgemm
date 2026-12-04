@@ -27,7 +27,7 @@
 
 #include <dlfcn.h>
 #include <hip/hip_runtime.h>
-#include <rocm_sgemm/kernel/common.hpp>
+#include <rocm_sgemm/layout.hpp>
 #include <stdexcept>
 #include <string>
 
@@ -51,8 +51,8 @@ class loader
 {
     using dispatch_fn = void (*)(void*, void*, void*, size_t, size_t, size_t, int, int, int, void*);
 
-    void*       handle_  = nullptr;
-    dispatch_fn fn_f32_  = nullptr;
+    void*       handle_ = nullptr;
+    dispatch_fn fn_f32_ = nullptr;
 
     static dispatch_fn resolve(void* handle, const char* name)
     {

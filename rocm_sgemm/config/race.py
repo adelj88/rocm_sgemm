@@ -1,103 +1,65 @@
 #!/usr/bin/env python3
-"""SGEMM config racing tool.
+"""SGEMM config racing tool (AOT amdclang++ .hsaco + persistent Google Benchmark).
 
-This script allows racing two configurations against each other to determine the best one.
-It can run in two modes:
-1. File vs File racing: Compares two config files and keeps the best configs.
-2. Cross-Layout Sanity Check: For a given matrix size and A/B layout, it checks
-   if the row-major C config is better than the col-major C config (and vice versa)
-   by evaluating both configs on both layouts.
+Races two configurations against each other with interleaved Google Benchmark runs:
+1. File vs File racing: compares two config files and keeps the faster config per cell.
+2. Cross-Layout Sanity Check: checks whether row-major C and col-major C configs beat
+   each other on the opposite C layout for the same A/B layout.
 """
 
-import subprocess
-import json
-import re
 import argparse
-import sys
+import json
+import math
 import statistics
+import sys
 from pathlib import Path
 
-# Canonical tunable-parameter order. Must match tune.py's PARAM_ORDER and the argument order the
-# C++ tuner binary expects: M N K <these params in order> layout_a layout_b layout_c gpu_arch.
-PARAM_ORDER = [
-    'warps_m', 'warps_n',
-    'warp_tile_m_count', 'warp_tile_n_count',
-    'thread_tile_m', 'thread_tile_n', 'threads_n', 'block_k',
-    'single_buffer', 'swizzle'
-]
+from tune import PARAM_ORDER, SGEMMTuner
 
-# ======================================================================
-# Execution Helpers
-# ======================================================================
 
-def _parse_benchmark_output(output):
-    """Extracts the execution time (in ms) from the C++ tuner stdout."""
-    for line in output.strip().split('\n'):
-        if 'manual_time_mean' in line and 'repeats:' in line:
-            m = re.search(r'(\d+\.?\d*)\s+ms', line)
-            if m: return float(m.group(1))
-        elif ('dynamic_kernel' in line and 'manual_time' in line
-              and '_mean' not in line):
-            m = re.search(r'(\d+\.?\d*)\s+ms', line)
-            if m: return float(m.group(1))
-    return None
+def run_head_to_head(tuner, M, N, K, la, lb, lc, cfg1, cfg2, rounds=5):
+    """Compiles cfg1 & cfg2 once in parallel, then races them interleaved on the GPU."""
+    d1 = cfg1 if isinstance(cfg1, dict) else dict(zip(PARAM_ORDER, cfg1))
+    d2 = cfg2 if isinstance(cfg2, dict) else dict(zip(PARAM_ORDER, cfg2))
+    tuner._compile_batch([d1, d2], M, N, la, lb, lc)
 
-def evaluate_config_once(M, N, K, la, lb, lc, config, gpu_arch):
-    """Compiles and runs the kernel configuration on the GPU ONE time, returning execution time."""
-    # config could be a dict or a tuple (in PARAM_ORDER). Handle both.
-    d = config if isinstance(config, dict) else dict(zip(PARAM_ORDER, config))
+    def bench_one(d):
+        status, val = tuner._bench_compiled(d, M, N, K, la, lb, lc)
+        if status == "OK" and math.isfinite(val) and val > 0.0:
+            return val
+        return float('inf')
 
-    try:
-        result = subprocess.run([
-            "./rocm_sgemm/tuner",
-            str(M), str(N), str(K),
-            *[str(d[name]) for name in PARAM_ORDER],
-            str(la), str(lb), str(lc), gpu_arch
-        ], capture_output=True, text=True, timeout=60, check=False)
-        if result.returncode == 0:
-            t = _parse_benchmark_output(result.stdout)
-            if t is not None:
-                return t
-    except Exception:
-        pass
-    return float('inf')
-
-def run_head_to_head(M, N, K, la, lb, lc, cfg1, cfg2, gpu_arch, rounds=5):
-    """Races cfg1 and cfg2 interleaved to handle noise. Returns winner, scores, and medians."""
-    wins1 = 0
-    wins2 = 0
-    t1_avg = []
-    t2_avg = []
+    wins1 = 0.0
+    wins2 = 0.0
+    t1_runs = []
+    t2_runs = []
 
     for i in range(rounds):
-        # Swap order each round to be completely fair regarding thermal throttling
         if i % 2 == 0:
-            t1 = evaluate_config_once(M, N, K, la, lb, lc, cfg1, gpu_arch)
-            t2 = evaluate_config_once(M, N, K, la, lb, lc, cfg2, gpu_arch)
+            t1 = bench_one(d1)
+            t2 = bench_one(d2)
         else:
-            t2 = evaluate_config_once(M, N, K, la, lb, lc, cfg2, gpu_arch)
-            t1 = evaluate_config_once(M, N, K, la, lb, lc, cfg1, gpu_arch)
+            t2 = bench_one(d2)
+            t1 = bench_one(d1)
 
-        if t1 != float('inf'): t1_avg.append(t1)
-        if t2 != float('inf'): t2_avg.append(t2)
+        if math.isfinite(t1):
+            t1_runs.append(t1)
+        if math.isfinite(t2):
+            t2_runs.append(t2)
 
         if t1 < t2:
-            wins1 += 1
+            wins1 += 1.0
         elif t2 < t1:
-            wins2 += 1
+            wins2 += 1.0
         else:
             wins1 += 0.5
             wins2 += 0.5
 
-    m1 = statistics.median(t1_avg) if t1_avg else float('inf')
-    m2 = statistics.median(t2_avg) if t2_avg else float('inf')
-
+    m1 = statistics.median(t1_runs) if t1_runs else float('inf')
+    m2 = statistics.median(t2_runs) if t2_runs else float('inf')
     winner = 1 if wins1 >= wins2 else 2
     return winner, wins1, wins2, m1, m2
 
-# ======================================================================
-# I/O helpers
-# ======================================================================
 
 def load_existing_json(path):
     if not Path(path).exists():
@@ -114,7 +76,6 @@ def load_existing_json(path):
                   f"{'0' if l['B']=='row_major' else '1'}_"
                   f"{'0' if l['C']=='row_major' else '1'}")
             c = e['config']
-
             out.setdefault(sk, {})[lk] = tuple(
                 c.get(p, 8 if p == 'swizzle' else 0) for p in PARAM_ORDER)
         return out
@@ -122,8 +83,10 @@ def load_existing_json(path):
         print(f"Error loading '{path}': {e}")
         return None
 
+
 def tuple_to_dict(config_tuple):
     return dict(zip(PARAM_ORDER, config_tuple))
+
 
 def save_json(merged_data, output_path):
     configs = []
@@ -136,126 +99,111 @@ def save_json(merged_data, output_path):
                 "layout": {
                     "A": "row_major" if la == 0 else "col_major",
                     "B": "row_major" if lb == 0 else "col_major",
-                    "C": "row_major" if lc == 0 else "col_major"
+                    "C": "row_major" if lc == 0 else "col_major",
                 },
-                "config": tuple_to_dict(cfg_tuple)
+                "config": tuple_to_dict(cfg_tuple),
             })
-
     with open(output_path, "w") as f:
         json.dump({"configurations": configs}, f, indent=4)
     print(f"\nSaved final configurations to {output_path}")
 
-# ======================================================================
-# Main Logic
-# ======================================================================
 
 def main():
-    p = argparse.ArgumentParser(description='SGEMM Config Racing Tool')
+    p = argparse.ArgumentParser(description='SGEMM Config Racing Tool (AOT amdclang++ + Google Benchmark)')
     p.add_argument('--config1', required=True, help='Path to the first config JSON file')
     p.add_argument('--config2', help='Path to the second config JSON file (optional)')
-    p.add_argument('--cross-check', action='store_true', help='Race row-major C and col-major C configs against each other for the same A/B layouts')
+    p.add_argument('--cross-check', action='store_true',
+                   help='Race row-major C and col-major C configs against each other for the same A/B layouts')
     p.add_argument('--gpu-arch', default='gfx1100', help='GPU architecture (default: gfx1100)')
-    p.add_argument('--repeats', type=int, default=5, help='Number of executions per config to find median (default: 5)')
-    p.add_argument('--output', default='gemm_config_raced.json', help='Output JSON file (default: gemm_config_raced.json)')
+    p.add_argument('--repeats', type=int, default=5, help='Number of interleaved rounds (default: 5)')
+    p.add_argument('--min-time', type=float, default=0.25, help='Google Benchmark MinTime in seconds (default: 0.25)')
+    p.add_argument('--tuner', default='./rocm_sgemm/tuner', help='Path to tuner binary')
+    p.add_argument('--cache-dir', default=None, help='Disk cache dir for compiled .hsaco objects')
+    p.add_argument('--output', default='gemm_config_raced.json', help='Output JSON file')
     args = p.parse_args()
 
     data1 = load_existing_json(args.config1)
     if not data1:
         print("Failed to load config1. Exiting.")
         sys.exit(1)
-
     data2 = load_existing_json(args.config2) if args.config2 else None
 
-    # We will build the merged dictionary representing the best configs
-    final_merged = {}
+    final_merged = {sk: dict(layouts) for sk, layouts in data1.items()}
+    tuner = SGEMMTuner(
+        gpu_arch=args.gpu_arch,
+        tuner_bin=args.tuner,
+        min_time_s=args.min_time,
+        cache_dir=args.cache_dir,
+        jobs=2,
+    )
 
-    # Deep copy data1 into final_merged
-    for sk, layouts in data1.items():
-        final_merged[sk] = {}
-        for lk, cfg in layouts.items():
-            final_merged[sk][lk] = cfg
-
-    # 1. File vs File Racing
-    if data2:
-        print(f"\n--- Racing {args.config1} vs {args.config2} ---")
-        for sk, layouts2 in data2.items():
-            if sk not in final_merged:
-                final_merged[sk] = {}
-                for lk, cfg in layouts2.items():
-                    final_merged[sk][lk] = cfg
-                continue
-
-            M, N, K = map(int, sk.split('x'))
-            for lk, cfg2 in layouts2.items():
-                if lk not in final_merged[sk]:
-                    final_merged[sk][lk] = cfg2
+    try:
+        if data2:
+            print(f"\n--- Racing {args.config1} vs {args.config2} ---")
+            for sk, layouts2 in data2.items():
+                if sk not in final_merged:
+                    final_merged[sk] = dict(layouts2)
                     continue
-
-                cfg1 = final_merged[sk][lk]
-                if cfg1 == cfg2:
-                    continue # They are identical
-
-                la, lb, lc = map(int, lk.split('_'))
-
-                print(f"\n[{sk} | A={la} B={lb} C={lc}] Configurations differ. Racing for {args.repeats} rounds...")
-                winner, wins1, wins2, m1, m2 = run_head_to_head(M, N, K, la, lb, lc, cfg1, cfg2, args.gpu_arch, args.repeats)
-
-                if m1 == float('inf') and m2 == float('inf'):
-                    print("  Both configs failed!")
-                    continue
-
-                if winner == 1:
-                    print(f"  Config 1 Won! (Score: {wins1}-{wins2}) Median: {m1:.3f}ms vs {m2:.3f}ms")
-                    # final_merged already has cfg1
-                else:
-                    print(f"  Config 2 Won! (Score: {wins2}-{wins1}) Median: {m2:.3f}ms vs {m1:.3f}ms - Overwriting...")
-                    final_merged[sk][lk] = cfg2
-
-    # 2. Cross-Layout Sanity Check
-    if args.cross_check:
-        print("\n--- Cross-Layout Sanity Check (Row vs Col C) ---")
-        for sk, layouts in list(final_merged.items()):
-            M, N, K = map(int, sk.split('x'))
-
-            # Find matching (la, lb) pairs where both lc=0 and lc=1 exist
-            la_lb_pairs = set(f"{la}_{lb}" for lk in layouts for la, lb, lc in [map(int, lk.split('_'))])
-
-            for la_lb in la_lb_pairs:
-                lk0 = f"{la_lb}_0"
-                lk1 = f"{la_lb}_1"
-
-                if lk0 in layouts and lk1 in layouts:
-                    cfg0 = final_merged[sk][lk0]
-                    cfg1 = final_merged[sk][lk1]
-
-                    if cfg0 == cfg1:
-                        continue # Already the same
-
-                    la, lb = map(int, la_lb.split('_'))
-
-                    print(f"\n[{sk} | A={la} B={lb}] Configs differ between C=0 and C=1. Cross-racing...")
-
-                    # Race on layout C=0
-                    print(f"  Racing on layout C=0 (Row-Major Output):")
-                    winner, wins0, wins1, m0, m1 = run_head_to_head(M, N, K, la, lb, 0, cfg0, cfg1, args.gpu_arch, args.repeats)
-
+                M, N, K = map(int, sk.split('x'))
+                for lk, cfg2 in layouts2.items():
+                    if lk not in final_merged[sk]:
+                        final_merged[sk][lk] = cfg2
+                        continue
+                    cfg1 = final_merged[sk][lk]
+                    if cfg1 == cfg2:
+                        continue
+                    la, lb, lc = map(int, lk.split('_'))
+                    print(f"\n[{sk} | A={la} B={lb} C={lc}] Configurations differ. Racing for {args.repeats} rounds...")
+                    winner, wins1, wins2, m1, m2 = run_head_to_head(
+                        tuner, M, N, K, la, lb, lc, cfg1, cfg2, args.repeats
+                    )
+                    if m1 == float('inf') and m2 == float('inf'):
+                        print("  Both configs failed!")
+                        continue
                     if winner == 1:
-                        print(f"    Original Row-Major config won (Score: {wins0}-{wins1}) Median: {m0:.3f}ms vs {m1:.3f}ms")
+                        print(f"  Config 1 Won! (Score: {wins1}-{wins2}) Median: {m1:.3f}ms vs {m2:.3f}ms")
                     else:
-                        print(f"    Col-Major config won on Row-Major layout! (Score: {wins1}-{wins0}) Median: {m1:.3f}ms vs {m0:.3f}ms - Updating C=0")
-                        final_merged[sk][lk0] = cfg1
+                        print(f"  Config 2 Won! (Score: {wins2}-{wins1}) Median: {m2:.3f}ms vs {m1:.3f}ms - Overwriting...")
+                        final_merged[sk][lk] = cfg2
 
-                    # Race on layout C=1
-                    print(f"  Racing on layout C=1 (Col-Major Output):")
-                    winner, wins0, wins1, m0, m1 = run_head_to_head(M, N, K, la, lb, 1, cfg0, cfg1, args.gpu_arch, args.repeats)
+        if args.cross_check:
+            print("\n--- Cross-Layout Sanity Check (Row vs Col C) ---")
+            for sk, layouts in list(final_merged.items()):
+                M, N, K = map(int, sk.split('x'))
+                la_lb_pairs = sorted({f"{la}_{lb}" for lk in layouts for la, lb, _ in [map(int, lk.split('_'))]})
+                for la_lb in la_lb_pairs:
+                    lk0, lk1 = f"{la_lb}_0", f"{la_lb}_1"
+                    if lk0 in layouts and lk1 in layouts:
+                        cfg0, cfg1 = final_merged[sk][lk0], final_merged[sk][lk1]
+                        if cfg0 == cfg1:
+                            continue
+                        la, lb = map(int, la_lb.split('_'))
+                        print(f"\n[{sk} | A={la} B={lb}] Configs differ between C=0 and C=1. Cross-racing...")
 
-                    if winner == 2:
-                        print(f"    Original Col-Major config won (Score: {wins1}-{wins0}) Median: {m1:.3f}ms vs {m0:.3f}ms")
-                    else:
-                        print(f"    Row-Major config won on Col-Major layout! (Score: {wins0}-{wins1}) Median: {m0:.3f}ms vs {m1:.3f}ms - Updating C=1")
-                        final_merged[sk][lk1] = cfg0
+                        print("  Racing on layout C=0 (Row-Major Output):")
+                        winner, wins0, wins1, m0, m1 = run_head_to_head(
+                            tuner, M, N, K, la, lb, 0, cfg0, cfg1, args.repeats
+                        )
+                        if winner == 1:
+                            print(f"    Original Row-Major config won (Score: {wins0}-{wins1}) Median: {m0:.3f}ms vs {m1:.3f}ms")
+                        else:
+                            print(f"    Col-Major config won on Row-Major layout! (Score: {wins1}-{wins0}) Median: {m1:.3f}ms vs {m0:.3f}ms - Updating C=0")
+                            final_merged[sk][lk0] = cfg1
+
+                        print("  Racing on layout C=1 (Col-Major Output):")
+                        winner, wins0, wins1, m0, m1 = run_head_to_head(
+                            tuner, M, N, K, la, lb, 1, cfg0, cfg1, args.repeats
+                        )
+                        if winner == 2:
+                            print(f"    Original Col-Major config won (Score: {wins1}-{wins0}) Median: {m1:.3f}ms vs {m0:.3f}ms")
+                        else:
+                            print(f"    Row-Major config won on Col-Major layout! (Score: {wins0}-{wins1}) Median: {m0:.3f}ms vs {m1:.3f}ms - Updating C=1")
+                            final_merged[sk][lk1] = cfg0
+    finally:
+        tuner.close()
 
     save_json(final_merged, args.output)
+
 
 if __name__ == "__main__":
     main()

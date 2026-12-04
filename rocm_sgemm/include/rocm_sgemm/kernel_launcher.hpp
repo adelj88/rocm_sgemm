@@ -41,8 +41,9 @@ namespace rocm_sgemm
  * @tparam layout_B The memory layout of the input matrix B.
  */
 template<class T, m_layout layout_C, m_layout layout_A, m_layout layout_B>
-struct kernel_launcher
+class kernel_launcher
 {
+public:
     using kernel_func_ptr = void (*)(T*, const T*, const T*, int, int, int);
 
     /**

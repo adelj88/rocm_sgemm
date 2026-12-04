@@ -1,98 +1,177 @@
 #!/usr/bin/env python3
-"""SGEMM kernel configuration tuner: population-free estimation-of-distribution search.
+"""SGEMM kernel configuration tuner powered by SALBO + parallel amdclang++ + persistent Google Benchmark.
 
-Finds a fast kernel configuration (warps, tiles, threads, block-k, buffering, swizzle) for each
-matrix size and memory layout within a fixed budget of real GPU benchmarks, learning purely
-from measured times with no hand-coded performance model.
+Compiles candidate `.hsaco` code objects through the exact production AOT LTO pipeline
+(`amdclang++ -x hip -c -fPIC` -> `.hip_fatbin` unbundle, zero hipRTC drift),
+caches compiled `.hsaco` objects on disk across matrix sizes, and benchmarks them inside a
+single persistent `./tuner --server` process using Google Benchmark.
 
-The only persistent state is the archive of benchmarked configs and their times. There is no
-population, island, or working set -- nothing whose size must be chosen or which carries state
-forward, and the valid configuration space is never enumerated. Each step everything is rebuilt
-from the archive:
-
-  1. Soft weighting. Every benchmarked config gets a scale-invariant weight w = (t_min / t)^beta,
-     so faster configs have more statistical leverage while slow ones still inform the model.
-     Failures get zero weight.
-
-  2. Linkage estimation (which parameters are coupled), from data only:
-       - weighted, Dirichlet-smoothed contingency tables over the archive;
-       - mutual information between every parameter pair;
-       - a finite-sample bias correction, MI -= (|Vi|-1)(|Vj|-1) / (2 * N_eff), removing the MI a
-         pair shows under independence purely from limited samples, so spurious couplings are
-         not learned (N_eff is the effective sample size of the weighting);
-       - symmetric-uncertainty normalization SU = 2*MI / (H_i + H_j) in [0,1], so a many-valued
-         parameter (e.g. block_k) does not outweigh a binary one;
-       - greedy agglomeration of parameters whose SU exceeds a floor into a partition of blocks.
-
-  3. Factored generative model. P(x) = product over blocks of P(x_block), each a Dirichlet-
-     smoothed weighted joint over that block's values. Sampling it produces configs that respect
-     the learned couplings while smoothing still allows novel-but-plausible combinations.
-
-  4. Acquisition. Candidates are SAMPLED from the model (plus random immigrants) and validated
-     against the constraints on the fly -- the full space is never enumerated, so cost is
-     independent of how many valid configs exist. A random-forest surrogate fit on the whole
-     archive scores the candidate pool by Expected Improvement; the argmax is benchmarked.
-
-Nothing scales with the size of the configuration space: the archive is bounded by the budget,
-the linkage model by the parameter count, and candidate generation is sampling with rejection.
-Determinism is per (size, layout) via one seeded RNG and a fixed-seed surrogate.
-
-Parameter-agnostic: adding or removing a tunable requires editing only `param_space`.
-
-Dependencies: numpy, scikit-learn.
+Dependencies: salbo (numpy, scikit-learn).
 """
 
-import subprocess
-import json
-import re
 import argparse
-import sys
-import random
-import itertools
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import hashlib
+import json
 import math
+import os
+import re
+import subprocess
+import sys
+import time
 from collections import defaultdict
 from pathlib import Path
 
-import numpy as np
-from sklearn.ensemble import RandomForestRegressor
+
+def _bootstrap_salbo():
+    """Locate salbo from site-packages, SALBO_DIR, FetchContent _deps, or sibling ~/code/salbo."""
+    candidates = []
+    env_dir = os.environ.get("SALBO_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir) / "src")
+        candidates.append(Path(env_dir))
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        candidates.append(parent / "_deps" / "salbo-src" / "src")
+        candidates.append(parent / "build" / "_deps" / "salbo-src" / "src")
+        candidates.append(parent / "salbo" / "src")
+    candidates.append(Path.home() / "code" / "salbo" / "src")
+    for p in candidates:
+        if (p / "salbo" / "__init__.py").is_file() and str(p) not in sys.path:
+            sys.path.insert(0, str(p))
+            break
 
 
-# Canonical tunable-parameter order. Single source of truth shared by the tuner's
-# param_space and the JSON read/merge helpers.
+_bootstrap_salbo()
+
+from salbo import (  # noqa: E402
+    AutoSearch,
+    BatchSelector,
+    ChoiceParam,
+    ExpectedImprovement,
+    Infeasible,
+    IntParam,
+    LaplaceFeasibility,
+    Optimizer,
+    RandomForestSurrogate,
+    SearchSpace,
+    canonical_key,
+)
+
+
 PARAM_ORDER = [
     'warps_m', 'warps_n',
     'warp_tile_m_count', 'warp_tile_n_count',
     'thread_tile_m', 'thread_tile_n', 'threads_n', 'block_k',
-    'single_buffer', 'swizzle'
+    'single_buffer', 'swizzle',
 ]
 
-# LDS inner-dimension padding (floats) applied to the transposed staging tiles, matching
-# lds_pad in the kernel's common.hpp. Row-major A and col-major B get padded.
 LDS_PAD = 4
+MAX_VGPRS = 256
+
+
+class PersistentTunerServer:
+    """Manages one persistent `./tuner --server` Google Benchmark worker process."""
+
+    def __init__(self, tuner_bin):
+        self.tuner_bin = tuner_bin
+        self._proc = None
+
+    def start(self):
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        self._proc = subprocess.Popen(
+            [self.tuner_bin, "--server"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+
+    def bench(self, hsaco_path, symbol, M, N, K, grid_x, block_size, min_time_s=0.15):
+        self.start()
+        assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+        cmd = f"BENCH {hsaco_path} {symbol} {M} {N} {K} {grid_x} {block_size} {min_time_s}\n"
+        try:
+            self._proc.stdin.write(cmd)
+            self._proc.stdin.flush()
+            line = self._proc.stdout.readline()
+        except Exception:
+            self.restart()
+            return ("ERR", "pipe_error")
+        if not line:
+            self.restart()
+            return ("ERR", "eof")
+        parts = line.strip().split()
+        if not parts:
+            return ("ERR", "empty")
+        if parts[0] == "OK" and len(parts) >= 2:
+            return ("OK", float(parts[1]))
+        if parts[0] == "SPILL":
+            return ("SPILL", int(parts[1]) if len(parts) >= 2 else 1)
+        return ("ERR", " ".join(parts[1:]))
+
+    def restart(self):
+        self.close()
+        self.start()
+
+    def close(self):
+        if self._proc is not None:
+            try:
+                if self._proc.poll() is None and self._proc.stdin is not None:
+                    self._proc.stdin.write("QUIT\n")
+                    self._proc.stdin.flush()
+                    self._proc.wait(timeout=5)
+            except Exception:
+                self._proc.kill()
+            self._proc = None
 
 
 class SGEMMTuner:
-    """Population-free EDA tuner for SGEMM kernel configurations."""
+    """SALBO + parallel amdclang++ + persistent Google Benchmark tuner for SGEMM."""
 
-    # ---- Search hyperparameters ----
-    WEIGHT_BETA        = 4.0   # soft-weight sharpness: w = (t_min / t) ** beta
-    DIRICHLET_ALPHA    = 0.5   # Jeffreys smoothing on contingency cells
-    SU_FLOOR           = 0.10  # min symmetric uncertainty to couple parameters
-    GROUP_CAP          = 4     # max parameters per linkage block
-    MIN_LINK_SAMPLES   = 12    # below this many finite evals -> univariate model (no linkage)
-    POOL_MODEL         = 48    # candidates sampled from the generative model per step
-    POOL_IMMIGRANT     = 16    # random-immigrant candidates per step
-    RESAMPLE_TRIES     = 200   # attempts to draw one valid, unseen candidate (space is sparse)
-    RF_TREES           = 48
+    RF_TREES = 48
 
     def __init__(self, max_shared_memory=65536, gpu_arch="gfx1100",
-                 random_seed=42):
+                 random_seed=42, tuner_bin="./rocm_sgemm/tuner",
+                 compiler=None, jobs=None, batch_size=8, min_time_s=0.15,
+                 async_compile=False, cache_dir=None, n_jobs=1):
         self.max_shared_memory = max_shared_memory
         self.gpu_arch = gpu_arch
         self.random_seed = random_seed
+        self.tuner_bin = tuner_bin
+        self.batch_size = max(1, int(batch_size))
+        self.min_time_s = float(min_time_s)
+        self.async_compile = bool(async_compile)
+        self.jobs = int(jobs) if jobs is not None else max(1, min(os.cpu_count() or 4, 16))
+        self.n_jobs = n_jobs
 
-        # All tunable parameters (generators). block_m/block_n are derived from these, never
-        # tuned directly, so every point in the Cartesian product is a real kernel geometry.
+        # Query CMake-baked include paths from `./tuner --paths`.
+        paths_out = subprocess.check_output([self.tuner_bin, "--paths"], text=True).strip()
+        paths = json.loads(paths_out)
+        self.project_include = str(Path(paths["project_source_dir"]) / "include" / "rocm_sgemm")
+        self.rmtile_include = paths["rmtile_include_dir"]
+        rocm_root = Path(paths["rocm_include_dir"])
+        self.compiler = compiler or str(rocm_root / "bin" / "amdclang++")
+        llvm_bin = rocm_root / "lib" / "llvm" / "bin"
+        self.llvm_nm = str(llvm_bin / "llvm-nm") if (llvm_bin / "llvm-nm").is_file() else "llvm-nm"
+        self.llvm_objcopy = (
+            str(llvm_bin / "llvm-objcopy") if (llvm_bin / "llvm-objcopy").is_file() else "llvm-objcopy"
+        )
+        self.offload_bundler = (
+            str(llvm_bin / "clang-offload-bundler")
+            if (llvm_bin / "clang-offload-bundler").is_file()
+            else "clang-offload-bundler"
+        )
+
+        self.cache_dir = Path(cache_dir or f".hsaco_cache_sgemm_{gpu_arch}").resolve()
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._compiled = {}  # cache_key -> (hsaco_path, symbol) or None
+
+        self._layout_infeasible = defaultdict(dict)
+        self._server = PersistentTunerServer(self.tuner_bin)
+
         self.param_space = {
             'warps_m':           [1, 2, 4, 8],
             'warps_n':           [1, 2, 4, 8],
@@ -114,15 +193,14 @@ class SGEMMTuner:
         assert self.param_names == PARAM_ORDER, (
             f"param_space order {self.param_names} != PARAM_ORDER {PARAM_ORDER}")
 
-        # The valid space is NOT enumerated -- it is sampled with rejection during search.
-        # Print an inexpensive sampled estimate of its size per layout for orientation only.
         self._print_layout_estimate()
 
+    def close(self):
+        self._server.close()
+
     def _print_layout_estimate(self):
-        """Prints a sampled estimate of the valid-config count per layout (no enumeration)."""
-        total_cartesian = 1
-        for vals in self._param_values:
-            total_cartesian *= len(vals)
+        import random
+        total_cartesian = math.prod(len(v) for v in self._param_values)
         rng = random.Random(self.random_seed)
         n_samples = 20000
         picks = [tuple(rng.choice(self._param_values[i]) for i in range(self.n_params))
@@ -142,13 +220,15 @@ class SGEMMTuner:
     # Configuration & constraint helpers
     # ------------------------------------------------------------------
 
-    def _check_constraints(self, config, layout_a=None, layout_b=None, layout_c=None):
-        """Hardware constraint checker. Rejects configs that exceed shared memory or warp limits.
+    def _dict_to_tuple(self, d):
+        return tuple(int(d[p]) for p in PARAM_ORDER)
 
-        Block dimensions are derived from the generators here (the same formula the kernel uses),
-        so geometry is valid by construction -- the only rejections are hardware limits and the
-        row-row mapper's swizzle rule.
-        """
+    def _tuple_to_dict(self, config):
+        return {name: int(config[i]) for i, name in enumerate(PARAM_ORDER)}
+
+    def _check_constraints(self, config, layout_a=None, layout_b=None, layout_c=None):
+        if isinstance(config, dict):
+            config = self._dict_to_tuple(config)
         warps_m = config[self.IDX['warps_m']]
         warps_n = config[self.IDX['warps_n']]
         warp_tile_m_count = config[self.IDX['warp_tile_m_count']]
@@ -162,45 +242,55 @@ class SGEMMTuner:
 
         if any(x < 0 for x in config):
             return False
-        # single_buffer is the only parameter allowed to be 0.
         if any(config[i] == 0 for i in range(self.n_params)
                if self.param_names[i] != 'single_buffer'):
             return False
-
-        # threads_n must divide the wave.
         if 32 % threads_n != 0:
             return False
-
-        # Row-major A + row-major B falls back to the plain tile mapper, which requires swizzle==8.
         if layout_a is not None and layout_b is not None:
-            if layout_a == 0 and layout_b == 0:
-                if swizzle != 8:
-                    return False
+            if layout_a == 0 and layout_b == 0 and swizzle != 8:
+                return False
 
-        # Derive the block tile from the generators (mirrors the kernel).
         threads_m = 32 // threads_n
-        warp_m = warp_tile_m_count * thread_tile_m * threads_m
-        warp_n = warp_tile_n_count * thread_tile_n * threads_n
-        block_m = warps_m * warp_m
-        block_n = warps_n * warp_n
+        block_m = warps_m * warp_tile_m_count * thread_tile_m * threads_m
+        block_n = warps_n * warp_tile_n_count * thread_tile_n * threads_n
         num_warps = warps_m * warps_n
 
-        # Threads per block must not exceed the hardware maximum (1024 => num_warps <= 32).
-        if num_warps > 32:
+        if num_warps == 1 or num_warps > 32:
             return False
         if block_m > 1024 or block_n > 1024:
             return False
 
+        acc = warp_tile_m_count * warp_tile_n_count * thread_tile_m * thread_tile_n
+        if acc > MAX_VGPRS:
+            return False
+
         lds = self._calc_lds(block_m, block_n, block_k, layout_a, layout_b)
         buffers = 1 if single_buffer else 2
-        if buffers * lds * 4 > self.max_shared_memory:  # sizeof(float)
+        if buffers * lds * 4 > self.max_shared_memory:
             return False
         return True
 
+    def _build_space(self, la, lb, lc):
+        params = [
+            IntParam('warps_m', self.param_space['warps_m']),
+            IntParam('warps_n', self.param_space['warps_n']),
+            IntParam('warp_tile_m_count', self.param_space['warp_tile_m_count']),
+            IntParam('warp_tile_n_count', self.param_space['warp_tile_n_count']),
+            IntParam('thread_tile_m', self.param_space['thread_tile_m']),
+            IntParam('thread_tile_n', self.param_space['thread_tile_n']),
+            IntParam('threads_n', self.param_space['threads_n']),
+            IntParam('block_k', self.param_space['block_k']),
+            ChoiceParam('single_buffer', self.param_space['single_buffer']),
+            ChoiceParam('swizzle', self.param_space['swizzle']),
+        ]
+        return SearchSpace(
+            params,
+            pre_filter=lambda cfg: self._check_constraints(cfg, la, lb, lc),
+        )
+
     @staticmethod
     def _calc_lds(block_m, block_n, block_k, layout_a=None, layout_b=None):
-        """LDS (shared-memory) element footprint of a config (before the float/byte + buffer
-        factors). Single source of truth for both the memory constraint and the report."""
         if layout_a is not None and layout_b is not None:
             pad_a = LDS_PAD if layout_a == 0 else 0
             pad_b = LDS_PAD if layout_b == 1 else 0
@@ -208,336 +298,409 @@ class SGEMMTuner:
             pad_a, pad_b = 0, 0
         return block_k * (block_m + pad_a) + block_k * (block_n + pad_b)
 
-    def _block_dims(self, d):
-        """Derive (block_m, block_n) from a config dict's generators (mirrors the kernel)."""
+    @staticmethod
+    def _block_dims(d):
         threads_m = 32 // d['threads_n']
         block_m = d['warps_m'] * d['warp_tile_m_count'] * d['thread_tile_m'] * threads_m
         block_n = d['warps_n'] * d['warp_tile_n_count'] * d['thread_tile_n'] * d['threads_n']
         return block_m, block_n
 
-    def _config_to_dict(self, config):
-        return {name: config[i] for i, name in enumerate(self.param_names)}
-
-    @staticmethod
-    def _hamming(a, b):
-        return sum(1 for x, y in zip(a, b) if x != y)
-
-    def _one_hot(self, config):
-        vec = []
-        for i in range(self.n_params):
-            for value in self._param_values[i]:
-                vec.append(1.0 if config[i] == value else 0.0)
-        return vec
-
     # ------------------------------------------------------------------
-    # Benchmarking execution
+    # Parallel amdclang++ --offload-device-only compiler + disk cache
     # ------------------------------------------------------------------
 
-    def _parse_benchmark_output(self, output):
-        for line in output.strip().split('\n'):
-            if 'manual_time_mean' in line and 'repeats:' in line:
-                m = re.search(r'(\d+\.?\d*)\s+ms', line)
-                if m:
-                    return float(m.group(1))
-            elif ('dynamic_kernel' in line and 'manual_time' in line and '_mean' not in line):
-                m = re.search(r'(\d+\.?\d*)\s+ms', line)
-                if m:
-                    return float(m.group(1))
+    def _extract_symbol(self, hsaco_path):
+        out = subprocess.check_output(
+            [self.llvm_nm, "--defined-only", str(hsaco_path)],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[1] == "T" and "kernel_gemm_impl" in parts[2]:
+                return parts[2]
         return None
 
-    def _warmup(self, M, N, K, la, lb, lc, config, rounds=5):
-        print(f"  [warmup] {rounds} rounds at {M}x{N}x{K} to ramp GPU clocks...", flush=True)
-        for _ in range(rounds):
-            if self._evaluate_config(M, N, K, la, lb, lc, config) == float('inf'):
-                print("  [warmup] warning: warmup config failed to run", flush=True)
-                break
+    def _compile_one(self, cfg_dict, la, lb, lc, is_aligned):
+        cfg_tuple = self._dict_to_tuple(cfg_dict)
+        cache_key = (cfg_tuple, la, lb, lc, int(is_aligned))
+        if cache_key in self._compiled:
+            return cache_key, self._compiled[cache_key], False
 
-    def _evaluate_config(self, M, N, K, la, lb, lc, config):
-        d = self._config_to_dict(config)
+        digest = hashlib.sha1(repr((cache_key, self.gpu_arch)).encode("utf-8")).hexdigest()[:16]
+        hip_path = self.cache_dir / f"k_{digest}.hip"
+        hsaco_path = self.cache_dir / f"k_{digest}.hsaco"
+        sym_path = self.cache_dir / f"k_{digest}.sym"
+
+        if hsaco_path.is_file() and sym_path.is_file():
+            sym = sym_path.read_text(encoding="utf-8").strip()
+            if sym:
+                return cache_key, (str(hsaco_path), sym), False
+
+        la_s = "m_layout::row_major" if la == 0 else "m_layout::col_major"
+        lb_s = "m_layout::row_major" if lb == 0 else "m_layout::col_major"
+        lc_s = "m_layout::row_major" if lc == 0 else "m_layout::col_major"
+        d = cfg_dict
+        src = (
+            "#include <kernel/kernel.hpp>\n"
+            "namespace rocm_sgemm {\n"
+            f"template class kernel_gemm_impl<float, {lc_s}, {la_s}, {lb_s}, "
+            f"{d['warps_m']}, {d['warps_n']}, {d['warp_tile_m_count']}, {d['warp_tile_n_count']}, "
+            f"{d['thread_tile_m']}, {d['thread_tile_n']}, {d['threads_n']}, {d['block_k']}, "
+            f"{d['single_buffer']}, {d['swizzle']}, {1 if is_aligned else 0}>;\n"
+            "}\n"
+        )
+        hip_path.write_text(src, encoding="utf-8")
+
+        tmp_obj = self.cache_dir / f"k_{digest}.tmp.o"
+        tmp_fatbin = self.cache_dir / f"k_{digest}.tmp.fatbin"
+        tmp_hsaco = self.cache_dir / f"k_{digest}.tmp.hsaco"
+        # Compile with -c (runs full clang-linker-wrapper AOT LTO into .hip_fatbin without
+        # host shared-library link overhead), then unbundle the device .hsaco for hipModuleLoad.
+        cmd = [
+            self.compiler,
+            "-x", "hip",
+            "-c",
+            "-fPIC",
+            "-O3",
+            "-DNDEBUG",
+            "-ffast-math",
+            "-mcumode",
+            "-std=gnu++20",
+            f"--offload-arch={self.gpu_arch}",
+            f"-I{self.project_include}",
+            f"-I{self.rmtile_include}",
+            str(hip_path),
+            "-o", str(tmp_obj),
+        ]
         try:
-            result = subprocess.run([
-                "./rocm_sgemm/tuner",
-                str(M), str(N), str(K),
-                str(d['warps_m']), str(d['warps_n']),
-                str(d['warp_tile_m_count']), str(d['warp_tile_n_count']),
-                str(d['thread_tile_m']), str(d['thread_tile_n']), str(d['threads_n']),
-                str(d['block_k']), str(d['single_buffer']), str(d['swizzle']),
-                str(la), str(lb), str(lc), self.gpu_arch
-            ], capture_output=True, text=True, timeout=60, check=False)
-            if result.returncode != 0:
-                return float('inf')
-            t = self._parse_benchmark_output(result.stdout)
-            return t if t is not None else float('inf')
-        except Exception:
-            return float('inf')
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+            if res.returncode != 0 or not tmp_obj.is_file():
+                return cache_key, None, True
+
+            r_obj = subprocess.run(
+                [self.llvm_objcopy, f"--dump-section=.hip_fatbin={tmp_fatbin}", str(tmp_obj)],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            if r_obj.returncode != 0 or not tmp_fatbin.is_file():
+                return cache_key, None, True
+
+            r_unb = subprocess.run(
+                [
+                    self.offload_bundler,
+                    "--unbundle",
+                    "--type=o",
+                    f"--targets=hipv4-amdgcn-amd-amdhsa--{self.gpu_arch}",
+                    f"--input={tmp_fatbin}",
+                    f"--output={tmp_hsaco}",
+                ],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            if r_unb.returncode != 0 or not tmp_hsaco.is_file():
+                return cache_key, None, True
+
+            sym = self._extract_symbol(tmp_hsaco)
+            if not sym:
+                return cache_key, None, True
+
+            os.replace(tmp_hsaco, hsaco_path)
+            sym_path.write_text(sym + "\n", encoding="utf-8")
+            return cache_key, (str(hsaco_path), sym), True
+        finally:
+            tmp_obj.unlink(missing_ok=True)
+            tmp_fatbin.unlink(missing_ok=True)
+            tmp_hsaco.unlink(missing_ok=True)
+
+    def _compile_batch(self, cfgs, M, N, la, lb, lc):
+        """Compile all uncached configs in `cfgs` in parallel via amdclang++."""
+        tasks = []
+        seen_keys = set()
+        for cfg in cfgs:
+            bm, bn = self._block_dims(cfg)
+            aligned = (M % bm == 0 and N % bn == 0)
+            ck = (self._dict_to_tuple(cfg), la, lb, lc, int(aligned))
+            if ck not in self._compiled and ck not in seen_keys:
+                seen_keys.add(ck)
+                tasks.append((cfg, la, lb, lc, aligned))
+
+        newly_built = 0
+        if tasks:
+            with ThreadPoolExecutor(max_workers=min(self.jobs, len(tasks))) as ex:
+                futs = [ex.submit(self._compile_one, *t) for t in tasks]
+                for f in futs:
+                    ck, artifact, was_built = f.result()
+                    self._compiled[ck] = artifact
+                    if was_built:
+                        newly_built += 1
+        return newly_built
+
+    def _bench_compiled(self, cfg_dict, M, N, K, la, lb, lc):
+        bm, bn = self._block_dims(cfg_dict)
+        aligned = (M % bm == 0 and N % bn == 0)
+        ck = (self._dict_to_tuple(cfg_dict), la, lb, lc, int(aligned))
+        artifact = self._compiled.get(ck)
+        if artifact is None:
+            return ("COMPILE_ERR", None)
+        hsaco_path, symbol = artifact
+        grid_m = (M + bm - 1) // bm
+        grid_n = (N + bn - 1) // bn
+        block_size = cfg_dict['warps_m'] * cfg_dict['warps_n'] * 32
+        return self._server.bench(
+            hsaco_path, symbol, M, N, K, grid_m * grid_n, block_size, self.min_time_s
+        )
+
+    def _warmup(self, M, N, K, la, lb, lc, baseline, rounds=5):
+        """Ramp GPU clocks on a valid, non-spilling config."""
+        import numpy as np
+        space = self._build_space(la, lb, lc)
+        candidates = []
+        if baseline is not None and self._check_constraints(baseline, la, lb, lc):
+            candidates.append(self._tuple_to_dict(baseline))
+        candidates.extend(space.sample(8, np.random.default_rng(self.random_seed + 999)))
+        self._compile_batch(candidates[:4], M, N, la, lb, lc)
+        for cfg in candidates[:4]:
+            status, _ = self._bench_compiled(cfg, M, N, K, la, lb, lc)
+            if status == "OK":
+                print(f"  [warmup] {rounds} rounds at {M}x{N}x{K} to ramp GPU clocks...", flush=True)
+                for _ in range(rounds - 1):
+                    self._bench_compiled(cfg, M, N, K, la, lb, lc)
+                return
+        print("  [warmup] warning: no non-spilling warmup config found", flush=True)
 
     # ------------------------------------------------------------------
-    # Linkage estimation (weighted, bias-corrected mutual information)
-    # ------------------------------------------------------------------
-
-    def _learn_linkage(self, configs, weights):
-        """Returns a partition of parameter indices into linkage blocks (list of tuples).
-
-        Blocks are formed by greedily merging parameters whose bias-corrected symmetric
-        uncertainty exceeds SU_FLOOR, capped at GROUP_CAP. Below MIN_LINK_SAMPLES effective
-        samples, returns singletons (a univariate model -- nothing reliable to couple yet).
-        """
-        n = self.n_params
-        singletons = [(i,) for i in range(n)]
-        if len(configs) < self.MIN_LINK_SAMPLES:
-            return singletons
-
-        w_sum = sum(weights)
-        w_sq = sum(w * w for w in weights)
-        if w_sum <= 0 or w_sq <= 0:
-            return singletons
-        n_eff = (w_sum * w_sum) / w_sq
-        alpha = self.DIRICHLET_ALPHA
-
-        marg = []
-        entropy = [0.0] * n
-        for i in range(n):
-            vals = self._param_values[i]
-            counts = {v: 0.0 for v in vals}
-            for cfg, w in zip(configs, weights):
-                counts[cfg[i]] += w
-            denom = w_sum + alpha * len(vals)
-            p = {v: (counts[v] + alpha) / denom for v in vals}
-            marg.append(p)
-            entropy[i] = -sum(pv * math.log(pv) for pv in p.values() if pv > 0)
-
-        su = [[0.0] * n for _ in range(n)]
-        for i in range(n):
-            for j in range(i + 1, n):
-                vi, vj = self._param_values[i], self._param_values[j]
-                joint = defaultdict(float)
-                for cfg, w in zip(configs, weights):
-                    joint[(cfg[i], cfg[j])] += w
-                n_joint = len(vi) * len(vj)
-                denom = w_sum + alpha * n_joint
-                mi = 0.0
-                for a in vi:
-                    for b in vj:
-                        p_ij = (joint.get((a, b), 0.0) + alpha) / denom
-                        mi += p_ij * math.log(p_ij / (marg[i][a] * marg[j][b]))
-                mi_corr = mi - (len(vi) - 1) * (len(vj) - 1) / (2.0 * n_eff)
-                mi_corr = max(0.0, mi_corr)
-                denom_h = entropy[i] + entropy[j]
-                su[i][j] = su[j][i] = (2.0 * mi_corr / denom_h) if denom_h > 1e-12 else 0.0
-
-        blocks = [[i] for i in range(n)]
-        while True:
-            best, best_su = None, self.SU_FLOOR
-            for a in range(len(blocks)):
-                for b in range(a + 1, len(blocks)):
-                    if len(blocks[a]) + len(blocks[b]) > self.GROUP_CAP:
-                        continue
-                    pairs = [(x, y) for x in blocks[a] for y in blocks[b]]
-                    avg = sum(su[x][y] for x, y in pairs) / len(pairs)
-                    if avg > best_su:
-                        best_su, best = avg, (a, b)
-            if best is None:
-                break
-            a, b = best
-            blocks[a] = blocks[a] + blocks[b]
-            blocks.pop(b)
-        return [tuple(sorted(g)) for g in blocks]
-
-    def _build_block_models(self, blocks, configs, weights):
-        w_sum = sum(weights)
-        alpha = self.DIRICHLET_ALPHA
-        models = []
-        for g in blocks:
-            value_lists = [self._param_values[i] for i in g]
-            cells = list(itertools.product(*value_lists))  # bounded by GROUP_CAP
-            counts = defaultdict(float)
-            for cfg, w in zip(configs, weights):
-                counts[tuple(cfg[i] for i in g)] += w
-            denom = w_sum + alpha * len(cells)
-            probs = [(counts.get(cell, 0.0) + alpha) / denom for cell in cells]
-            total = sum(probs)
-            cum, acc = [], 0.0
-            for p in probs:
-                acc += p / total
-                cum.append(acc)
-            models.append((g, cells, cum))
-        return models
-
-    def _sample_from_model(self, block_models, rng):
-        cfg = [None] * self.n_params
-        for g, cells, cum in block_models:
-            r = rng.random()
-            idx = 0
-            while idx < len(cum) - 1 and r > cum[idx]:
-                idx += 1
-            for pos, i in enumerate(g):
-                cfg[i] = cells[idx][pos]
-        return tuple(cfg)
-
-    def _sample_random_valid(self, rng, la, lb, lc, seen, produced):
-        for _ in range(self.RESAMPLE_TRIES):
-            cand = tuple(rng.choice(self._param_values[i]) for i in range(self.n_params))
-            if cand in seen or cand in produced:
-                continue
-            if self._check_constraints(cand, la, lb, lc):
-                return cand
-        return None
-
-    # ------------------------------------------------------------------
-    # Expected Improvement
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _expected_improvement(mu, sigma, best_val):
-        sigma = np.maximum(sigma, 1e-8)
-        diff = best_val - mu
-        z = diff / sigma
-        cdf = 0.5 * (1.0 + np.vectorize(math.erf)(z / math.sqrt(2.0)))
-        pdf = (1.0 / math.sqrt(2.0 * math.pi)) * np.exp(-0.5 * z * z)
-        return np.maximum(diff * cdf + sigma * pdf, 0.0)
-
-    # ------------------------------------------------------------------
-    # Core: population-free EDA search
+    # Core search loop (batched SALBO + parallel amdclang++ + persistent GB)
     # ------------------------------------------------------------------
 
     def tune_layout(self, M, N, K, layout_a, layout_b, layout_c,
-                    max_evaluations=300, existing_baseline=None):
-        rng = random.Random(self.random_seed)
+                    max_evaluations=300, existing_baseline=None, seed_pool=None):
+        t_start = time.time()
+        layout_key = (layout_a, layout_b, layout_c)
+        space = self._build_space(layout_a, layout_b, layout_c)
 
+        fresh_init = min(max(24, max_evaluations // 8), max_evaluations)
+        init_seeds = fresh_init
+        opt = Optimizer(
+            space,
+            minimize=True,
+            surrogate=RandomForestSurrogate(
+                n_estimators=self.RF_TREES,
+                min_samples_leaf=1,
+                log_transform=True,
+                n_jobs=self.n_jobs,
+            ),
+            feasibility=LaplaceFeasibility(
+                n_estimators=self.RF_TREES,
+                min_samples_leaf=1,
+                prior=1.0,
+                n_jobs=self.n_jobs,
+            ),
+            acquisition=ExpectedImprovement(xi=0.01),
+            search=AutoSearch(exact_threshold=4000, pool_size=384),
+            batch=BatchSelector(strategy="thompson"),
+            n_init=init_seeds,
+            seed=self.random_seed,
+        )
+
+
+        mode_s = "async" if self.async_compile else "phase-separated"
         print(f"\nTuning {M}x{N}x{K} layout A={layout_a} B={layout_b} C={layout_c}")
-        print(f"  budget: {max_evaluations} evals")
+        print(f"  budget: {max_evaluations} evals | batch: {self.batch_size} ({mode_s}) | compile jobs: {self.jobs}")
 
         total_evals = 0
+        timed_evals = 0
+        failed_evals = 0
+        scratch_count = 0
+        init_spills = 0
+        total_new_compiles = 0
+        t_compile_s = 0.0
+        t_gpu_s = 0.0
         best_config = None
         best_time = float('inf')
-        seen = {}
-        cache_hits = 0
+        observed_times = {}
 
-        def evaluate(config):
-            nonlocal total_evals, cache_hits, best_config, best_time
-            if config in seen:
-                cache_hits += 1
-                return seen[config]
-            t = self._evaluate_config(M, N, K, layout_a, layout_b, layout_c, config)
-            seen[config] = t
-            total_evals += 1
-            if t < best_time:
-                best_time = t
-                best_config = config
-                print(f"  New best: {config} -> {t:.3f}ms (eval {total_evals})")
-            return t
-
-        # 1. Space-filling initial design: farthest-point over random valid candidate batches
-        #    (batch sampling keeps this independent of the size of the valid space).
-        init_seeds = min(max(16, max_evaluations // 12), max_evaluations)
-        chosen = []
-        if existing_baseline is not None and self._check_constraints(
-                existing_baseline, layout_a, layout_b, layout_c):
-            evaluate(existing_baseline)
-            chosen.append(existing_baseline)
-        while total_evals < init_seeds and total_evals < max_evaluations:
-            produced = set()
-            batch = []
-            for _ in range(64):
-                c = self._sample_random_valid(rng, layout_a, layout_b, layout_c, seen, produced)
-                if c is not None:
-                    produced.add(c)
-                    batch.append(c)
-            if not batch:
-                break
-            if not chosen:
-                pick = batch[0]
+        def eval_one_and_tell(cfg, warm_start=False):
+            nonlocal total_evals, timed_evals, failed_evals, scratch_count
+            nonlocal t_gpu_s, best_config, best_time
+            cfg_tuple = self._dict_to_tuple(cfg)
+            tg0 = time.perf_counter()
+            status, val = self._bench_compiled(cfg, M, N, K, layout_a, layout_b, layout_c)
+            t_gpu_s += time.perf_counter() - tg0
+            if status == "SPILL":
+                scratch_count += 1
+                self._layout_infeasible[layout_key][cfg_tuple] = "register_spill"
+                opt.tell([cfg], [Infeasible("register_spill")], warm_start=warm_start)
+            elif status == "OK" and math.isfinite(val) and val > 0.0:
+                total_evals += 1
+                timed_evals += 1
+                observed_times.setdefault(cfg_tuple, []).append(float(val))
+                opt.tell([cfg], [val], warm_start=warm_start)
+                if val < best_time:
+                    best_time = val
+                    best_config = cfg_tuple
+                    print(f"  New best: {cfg_tuple} -> {val:.3f}ms "
+                          f"(eval {total_evals}, spills {scratch_count})", flush=True)
             else:
-                pick = max(batch, key=lambda c: min(self._hamming(c, s) for s in chosen))
-            evaluate(pick)
-            chosen.append(pick)
+                total_evals += 1
+                failed_evals += 1
+                reason = "compile_error" if status == "COMPILE_ERR" else "eval_failed"
+                self._layout_infeasible[layout_key][cfg_tuple] = reason
+                opt.tell([cfg], [Infeasible(reason)], warm_start=warm_start)
 
-        # 2. Model-based loop: rebuild linkage + generative model from the archive each step,
-        #    sample candidates, screen by EI, benchmark the argmax.
-        while total_evals < max_evaluations:
-            finite = [(c, t) for c, t in seen.items() if math.isfinite(t)]
-            if not finite:
-                cand = self._sample_random_valid(rng, layout_a, layout_b, layout_c, seen, set())
-                if cand is None:
-                    break
-                evaluate(cand)
+        # 1. Seed existing configs for this layout first (2-in-1: test known kernels before new ones).
+        ordered_seeds = []
+        seen_seed_keys = set()
+        for raw in ([existing_baseline] if existing_baseline is not None else []) + list(seed_pool or []):
+            if raw is None:
                 continue
+            d = self._tuple_to_dict(raw) if not isinstance(raw, dict) else raw
+            t = self._dict_to_tuple(d)
+            ck = canonical_key(d)
+            if (
+                ck not in seen_seed_keys
+                and self._check_constraints(d, layout_a, layout_b, layout_c)
+            ):
+                seen_seed_keys.add(ck)
+                ordered_seeds.append(d)
 
-            t_min = min(t for _, t in finite)
-            good_cfgs = [c for c, _ in finite]
-            weights = [(t_min / t) ** self.WEIGHT_BETA for _, t in finite]
+        if ordered_seeds:
+            seed_batch = ordered_seeds[:max_evaluations]
+            tc0 = time.perf_counter()
+            total_new_compiles += self._compile_batch(seed_batch, M, N, layout_a, layout_b, layout_c)
+            t_compile_s += time.perf_counter() - tc0
+            for cfg in seed_batch:
+                if total_evals >= max_evaluations:
+                    break
+                eval_one_and_tell(cfg, warm_start=True)
 
-            blocks = self._learn_linkage(good_cfgs, weights)
-            block_models = self._build_block_models(blocks, good_cfgs, weights)
+        init_seeds = total_evals + min(fresh_init, max(0, max_evaluations - total_evals))
 
-            produced = set()
-            candidates = []
-            tries = 0
-            while len(candidates) < self.POOL_MODEL and tries < self.POOL_MODEL * 8:
-                tries += 1
-                cand = self._sample_from_model(block_models, rng)
-                if (cand in seen or cand in produced
-                        or not self._check_constraints(cand, layout_a, layout_b, layout_c)):
-                    continue
-                produced.add(cand)
-                candidates.append(cand)
-            for _ in range(self.POOL_IMMIGRANT):
-                cand = self._sample_random_valid(rng, layout_a, layout_b, layout_c, seen, produced)
-                if cand is not None:
-                    produced.add(cand)
-                    candidates.append(cand)
-            if not candidates:
-                break
+        # 2. Main SALBO loop.
+        #    Default (phase-separated): compile batch across all CPU cores, wait for compilers
+        #    to finish so CPU is idle (critical on APUs / unified memory), then benchmark on GPU.
+        #    Optional (--async-compile): streaming 1-by-1 overlap for discrete GPUs.
+        if not self.async_compile:
+            while total_evals < max_evaluations:
+                if total_evals >= init_seeds and init_spills == 0:
+                    init_spills = scratch_count
+                step = min(self.batch_size, max_evaluations - total_evals)
+                batch = opt.ask(step)
+                if not batch:
+                    break
+                tc0 = time.perf_counter()
+                total_new_compiles += self._compile_batch(batch, M, N, layout_a, layout_b, layout_c)
+                t_compile_s += time.perf_counter() - tc0
+                for cfg in batch:
+                    if total_evals >= max_evaluations:
+                        break
+                    eval_one_and_tell(cfg)
+        else:
+            with ThreadPoolExecutor(max_workers=self.jobs) as compile_ex:
+                in_flight = {}
 
-            eval_cfgs = list(seen.keys())
-            y_raw = np.array([seen[c] for c in eval_cfgs], dtype=np.float64)
-            finite_mask = np.isfinite(y_raw)
-            penalty = float(np.max(y_raw[finite_mask])) * 5.0 if np.any(finite_mask) else 1.0e6
-            y_log = np.log(np.clip(np.where(finite_mask, y_raw, penalty), 1e-6, None))
-            x_train = np.array([self._one_hot(c) for c in eval_cfgs], dtype=np.float32)
-            x_pool = np.array([self._one_hot(c) for c in candidates], dtype=np.float32)
+                def submit_one():
+                    proposed = opt.ask(1)
+                    if not proposed:
+                        return False
+                    cfg = proposed[0]
+                    bm, bn = self._block_dims(cfg)
+                    aligned = (M % bm == 0 and N % bn == 0)
+                    fut = compile_ex.submit(self._compile_one, cfg, layout_a, layout_b, layout_c, aligned)
+                    in_flight[fut] = cfg
+                    return True
 
-            rf = RandomForestRegressor(n_estimators=self.RF_TREES, max_features='sqrt',
-                                       min_samples_leaf=1, random_state=self.random_seed,
-                                       n_jobs=-1)
-            rf.fit(x_train, y_log)
-            tree_preds = np.array([tree.predict(x_pool) for tree in rf.estimators_])
-            mu = np.mean(tree_preds, axis=0)
-            sigma = np.std(tree_preds, axis=0)
-            best_y_log = float(np.min(y_log[finite_mask]))
-            ei = self._expected_improvement(mu, sigma, best_y_log)
+                def refill():
+                    target = min(self.batch_size, max(0, max_evaluations - total_evals))
+                    while len(in_flight) < target:
+                        if not submit_one():
+                            break
 
-            max_ei = np.max(ei)
-            cand_idx = np.where(np.abs(ei - max_ei) < 1e-12)[0]
-            chosen_idx = cand_idx[0] if len(cand_idx) == 1 else cand_idx[int(np.argmin(mu[cand_idx]))]
-            evaluate(candidates[int(chosen_idx)])
+                refill()
+                while in_flight and total_evals < max_evaluations:
+                    if total_evals >= init_seeds and init_spills == 0:
+                        init_spills = scratch_count
+                    tc0 = time.perf_counter()
+                    done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                    t_compile_s += time.perf_counter() - tc0
 
-        print(f"  Population-free EDA done (Evaluated {total_evals} configs)")
+                    for fut in done:
+                        cfg = in_flight.pop(fut)
+                        ck, artifact, was_built = fut.result()
+                        self._compiled[ck] = artifact
+                        if was_built:
+                            total_new_compiles += 1
+                        if total_evals < max_evaluations:
+                            eval_one_and_tell(cfg)
+                            refill()
+
+                # Drain any remaining prefetched compiles into disk cache without throwing away work.
+                for fut in list(in_flight.keys()):
+                    ck, artifact, was_built = fut.result()
+                    self._compiled[ck] = artifact
+                    if was_built:
+                        total_new_compiles += 1
+
+        # 3. Zero-compile cross-sweep of already-compiled feasible kernels for this layout.
+        infeas_set = set(self._layout_infeasible[layout_key].keys())
+        cached_unseen = []
+        for ck, artifact in list(self._compiled.items()):
+            if artifact is None or len(ck) != 5:
+                continue
+            c_tuple, c_la, c_lb, c_lc, c_aligned = ck
+            if (c_la, c_lb, c_lc) != layout_key:
+                continue
+            if c_tuple in observed_times or c_tuple in infeas_set:
+                continue
+            c_dict = self._tuple_to_dict(c_tuple)
+            bm, bn = self._block_dims(c_dict)
+            if int(M % bm == 0 and N % bn == 0) != c_aligned:
+                continue
+            if self._check_constraints(c_dict, layout_a, layout_b, layout_c):
+                cached_unseen.append(c_dict)
+        if cached_unseen:
+            sweep_limit = 24
+            if len(cached_unseen) > sweep_limit and len(opt.feasible_observations) >= opt.min_feasible_for_model:
+                import numpy as np
+                pred_mean, _, p_feas = opt.predict(cached_unseen)
+                rank = np.asarray(pred_mean, dtype=np.float64).reshape(-1) / np.maximum(
+                    np.asarray(p_feas, dtype=np.float64).reshape(-1), 1e-6
+                )
+                order = np.argsort(rank)[:sweep_limit]
+                cached_unseen = [cached_unseen[int(i)] for i in order]
+            for cfg in cached_unseen:
+                eval_one_and_tell(cfg)
+
+        elapsed = time.time() - t_start
+        print(f"  SALBO done in {elapsed:.1f}s (compile={t_compile_s:.1f}s for {total_new_compiles} new, "
+              f"GPU={t_gpu_s:.1f}s | evals={total_evals}: {timed_evals} timed, {failed_evals} failed; "
+              f"spills={scratch_count}: {init_spills} init, {scratch_count - init_spills} model)")
 
         if best_config is None:
             print("  No valid configurations found!")
             return None
 
-        d = self._config_to_dict(best_config)
+        d = self._tuple_to_dict(best_config)
         block_m, block_n = self._block_dims(d)
         lds = self._calc_lds(block_m, block_n, d['block_k'], layout_a, layout_b)
         mem = (1 if d['single_buffer'] else 2) * lds * 4
-        unique = len(seen)
         print(f"\n  Best: {best_config} -> {best_time:.3f}ms")
+        print(f"  Tile: block_m={block_m}, block_n={block_n}, block_k={d['block_k']}")
         print(f"  Memory: {mem}/{self.max_shared_memory} bytes")
-        print(f"  Evals: {unique} unique, {cache_hits} cache hits")
+        print(f"  Evals: {total_evals} unique, {scratch_count} scratch")
 
         return {
-            'config': self._config_to_dict(best_config),
+            'config': d,
             'raw_config': best_config,
             'time_ms': float(best_time),
             'evaluations': total_evals,
+            'scratch_evals': scratch_count,
+            'elapsed_s': elapsed,
             'memory_used_bytes': mem,
             'space_coverage_percent': 0.0,
         }
 
     def tune_all(self, sizes=None, layouts=None, max_evaluations=300,
-                 existing_configs=None, overwrite=False):
+                 existing_configs=None, overwrite=False, on_cell_done=None,
+                 skip_existing=None):
         if sizes is None:
             sizes = [(1024, 1024, 1024), (2048, 2048, 2048),
                      (4096, 4096, 4096), (8192, 8192, 8192)]
@@ -545,37 +708,50 @@ class SGEMMTuner:
             layouts = [(0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1),
                        (1, 0, 0), (1, 0, 1), (1, 1, 0), (1, 1, 1)]
 
+        existing_by_layout = defaultdict(list)
+        if not overwrite and existing_configs:
+            for ld in existing_configs.values():
+                for lk, cfg in ld.items():
+                    if cfg not in existing_by_layout[lk]:
+                        existing_by_layout[lk].append(cfg)
+
         results = {}
-        for M, N, K in sizes:
-            sk = f"{M}x{N}x{K}"
-            results[sk] = {}
-            for la, lb, lc in layouts:
-                lk = f"{la}_{lb}_{lc}"
-                baseline = None if overwrite else (existing_configs or {}).get(sk, {}).get(lk)
+        try:
+            for M, N, K in sizes:
+                sk = f"{M}x{N}x{K}"
+                results[sk] = {}
+                for la, lb, lc in layouts:
+                    lk = f"{la}_{lb}_{lc}"
+                    if skip_existing and lk in skip_existing.get(sk, {}):
+                        print(f"\nSkipping {sk} layout {lk} (already present, --resume)", flush=True)
+                        continue
+                    baseline = None if overwrite else (existing_configs or {}).get(sk, {}).get(lk)
+                    self._warmup(M, N, K, la, lb, lc, baseline)
 
-                warm_cfg = baseline
-                if warm_cfg is None:
-                    warm_cfg = self._sample_random_valid(
-                        random.Random(self.random_seed), la, lb, lc, {}, set())
-                if warm_cfg is not None:
-                    self._warmup(M, N, K, la, lb, lc, warm_cfg)
-
-                result = self.tune_layout(M, N, K, la, lb, lc,
-                                          max_evaluations=max_evaluations,
-                                          existing_baseline=baseline)
-                if result:
-                    results[sk][lk] = {
-                        "M": M, "N": N, "K": K,
-                        "layout": {
-                            "A": "row_major" if la == 0 else "col_major",
-                            "B": "row_major" if lb == 0 else "col_major",
-                            "C": "row_major" if lc == 0 else "col_major"},
-                        "config": result['config'],
-                        "avg_time_ms": result['time_ms'],
-                        "evaluations": result['evaluations'],
-                        "memory_used_bytes": result['memory_used_bytes'],
-                        "space_coverage_percent": result['space_coverage_percent']
-                    }
+                    result = self.tune_layout(
+                        M, N, K, la, lb, lc,
+                        max_evaluations=max_evaluations,
+                        existing_baseline=baseline,
+                        seed_pool=None if overwrite else existing_by_layout.get(lk),
+                    )
+                    if result:
+                        results[sk][lk] = {
+                            "M": M, "N": N, "K": K,
+                            "layout": {
+                                "A": "row_major" if la == 0 else "col_major",
+                                "B": "row_major" if lb == 0 else "col_major",
+                                "C": "row_major" if lc == 0 else "col_major",
+                            },
+                            "config": result['config'],
+                            "avg_time_ms": result['time_ms'],
+                            "evaluations": result['evaluations'],
+                            "memory_used_bytes": result['memory_used_bytes'],
+                            "space_coverage_percent": result['space_coverage_percent'],
+                        }
+                        if on_cell_done is not None:
+                            on_cell_done(results)
+        finally:
+            self.close()
         return results
 
 
@@ -583,9 +759,24 @@ class SGEMMTuner:
 # I/O helpers
 # ======================================================================
 
+def resolve_input_path(input_arg, gpu_arch):
+    p = Path(input_arg)
+    if p.is_dir():
+        cand = p / f"gemm_config_{gpu_arch}.json"
+        if cand.exists():
+            return str(cand)
+        matches = sorted(p.glob("gemm_config_*.json"))
+        if len(matches) == 1:
+            return str(matches[0])
+        print(f"Warning: no gemm_config_{gpu_arch}.json found in '{input_arg}'.")
+        return None
+    return str(p)
+
+
 def load_existing_json(path):
-    if not Path(path).exists():
-        print(f"Warning: '{path}' not found.")
+    if not path or not Path(path).exists():
+        if path:
+            print(f"Warning: '{path}' not found.")
         return None
     try:
         with open(path) as f:
@@ -600,7 +791,7 @@ def load_existing_json(path):
             c = e['config']
             out.setdefault(sk, {})[lk] = tuple(
                 c.get(p, 8 if p == 'swizzle' else 0) for p in PARAM_ORDER)
-        print(f"Loaded {len(data.get('configurations',[]))} configs from '{path}'")
+        print(f"Loaded {len(data.get('configurations', []))} configs from '{path}'")
         return out
     except Exception as e:
         print(f"Error loading '{path}': {e}")
@@ -621,13 +812,29 @@ def merge_results(existing, new):
                 "layout": {
                     "A": "row_major" if la == 0 else "col_major",
                     "B": "row_major" if lb == 0 else "col_major",
-                    "C": "row_major" if lc == 0 else "col_major"},
+                    "C": "row_major" if lc == 0 else "col_major",
+                },
                 "config": {p: int(bl[i]) for i, p in enumerate(PARAM_ORDER)},
                 "avg_time_ms": None, "evaluations": 0,
-                "memory_used_bytes": None, "space_coverage_percent": 0}
+                "memory_used_bytes": None, "space_coverage_percent": 0,
+            }
     for sk, ld in new.items():
         merged.setdefault(sk, {}).update(ld)
     return merged
+
+
+def write_output_json(path, merged):
+    configs = []
+    for sr in merged.values():
+        for r in sr.values():
+            configs.append({
+                "range": {"M": r["M"], "N": r["N"], "K": r["K"]},
+                "layout": r["layout"], "config": r["config"],
+            })
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump({"configurations": configs}, f, indent=4)
+    os.replace(tmp, path)
 
 
 def parse_matrix_sizes(ss):
@@ -654,79 +861,67 @@ def parse_layouts(ss):
 
 
 def main():
-    p = argparse.ArgumentParser(
-        description='SGEMM kernel tuner (population-free EDA)',
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  python tune.py
-  python tune.py --input gemm_config_gfx1100.json --layouts r,r,r c,c,c
-  python tune.py --sizes 4096,4096,4096
-  python tune.py --budget 300 --seed 123
-  python tune.py --gpu-arch gfx1103
-        """)
-    p.add_argument('--input', '-i', help='Input JSON with existing configs')
+    p = argparse.ArgumentParser(description='SGEMM kernel tuner (SALBO + amdclang++ + Google Benchmark)')
+    p.add_argument('--input', '-i', help='Input JSON file or directory with existing configs')
     p.add_argument('--sizes', nargs='*', help='Matrix sizes as M,N,K')
     p.add_argument('--layouts', nargs='*', help='Layouts as A,B,C')
-    p.add_argument('--budget', type=int, default=300,
-                   help='Eval budget per layout (default: 300)')
-    p.add_argument('--seed', type=int, default=42)
+    p.add_argument('--budget', type=int, default=400, help='Eval budget per layout (default: 400)')
+    p.add_argument('--batch-size', type=int, default=8, help='SALBO batch size for parallel compiles (default: 8)')
+    p.add_argument('--min-time', type=float, default=0.15, help='Google Benchmark MinTime in seconds (default: 0.15)')
+    p.add_argument('--async-compile', action='store_true',
+                   help='Overlap CPU compiles with GPU timing (discrete GPUs only; avoid on APUs)')
+    p.add_argument('--jobs', type=int, default=None, help='Parallel amdclang++ jobs (default: min(cpus, 16))')
+    p.add_argument('--compiler', default=None, help='Path to amdclang++ (default: <ROCM>/bin/amdclang++)')
+    p.add_argument('--cache-dir', default=None, help='Disk cache dir for compiled .hsaco objects')
+    p.add_argument('--seed', type=int, default=0)
     p.add_argument('--gpu-arch', default='gfx1100')
     p.add_argument('--max-memory', type=int, default=65536)
-    p.add_argument('--output', default=None,
-                   help='Output JSON path (default: gemm_config_<arch>.json)')
-    p.add_argument('--overwrite', action='store_true',
-                   help='Overwrite existing configs without using them as baselines')
+    p.add_argument('--output', default=None, help='Output JSON path (default: gemm_config_<arch>.json)')
+    p.add_argument('--overwrite', action='store_true', help='Ignore input configs as baselines')
+    p.add_argument('--resume', action='store_true', help='Skip (size, layout) cells already in output JSON')
+    p.add_argument('--tuner', default='./rocm_sgemm/tuner', help='Path to tuner binary')
+    p.add_argument('--n-jobs', type=int, default=1, help='RF worker threads (default: 1, avoids contending with amdclang++)')
     args = p.parse_args()
 
     if args.output is None:
         args.output = f'gemm_config_{args.gpu_arch}.json'
 
-    existing = load_existing_json(args.input) if args.input else None
+    input_path = resolve_input_path(args.input, args.gpu_arch) if args.input else None
+    existing = load_existing_json(input_path) if input_path else None
+    resumed = load_existing_json(args.output) if (args.resume and Path(args.output).exists()) else None
+    base_for_merge = existing
+    if resumed:
+        base_for_merge = dict(existing or {})
+        for sk, ld in resumed.items():
+            base_for_merge.setdefault(sk, {}).update(ld)
+
     sizes = parse_matrix_sizes(args.sizes) if args.sizes else [
-        (1024, 1024, 1024), (2048, 2048, 2048), (4096, 4096, 4096),
-        (8192, 8192, 8192)]
+        (1024, 1024, 1024), (2048, 2048, 2048), (4096, 4096, 4096), (8192, 8192, 8192)]
     layouts = parse_layouts(args.layouts) if args.layouts else [
         (0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1),
         (1, 0, 0), (1, 0, 1), (1, 1, 0), (1, 1, 1)]
 
-    print("SGEMM Tuner (population-free EDA)")
-    print(f"  Seed: {args.seed}  GPU: {args.gpu_arch}  Budget: {args.budget}  Memory: {args.max_memory}")
-    print(f"  Sizes: {len(sizes)}  Layouts: {len(layouts)}")
+    print("SGEMM Tuner (SALBO + parallel amdclang++ + persistent Google Benchmark)")
+    print(f"  Seed: {args.seed}  GPU: {args.gpu_arch}  Budget: {args.budget}  Batch: {args.batch_size}")
+    print(f"  Sizes: {len(sizes)}  Layouts: {len(layouts)}  Resume: {args.resume}")
 
-    tuner = SGEMMTuner(args.max_memory, args.gpu_arch, args.seed)
-    results = tuner.tune_all(sizes, layouts, args.budget, existing, args.overwrite)
-    merged = merge_results(existing, results)
+    tuner = SGEMMTuner(
+        args.max_memory, args.gpu_arch, args.seed, args.tuner,
+        compiler=args.compiler, jobs=args.jobs, batch_size=args.batch_size,
+        min_time_s=args.min_time, async_compile=args.async_compile,
+        cache_dir=args.cache_dir, n_jobs=args.n_jobs,
+    )
 
-    configs = []
-    for sr in merged.values():
-        for r in sr.values():
-            configs.append({
-                "range": {"M": r["M"], "N": r["N"], "K": r["K"]},
-                "layout": r["layout"], "config": r["config"]})
+    def checkpoint(partial_results):
+        write_output_json(args.output, merge_results(base_for_merge, partial_results))
 
-    with open(args.output, "w") as f:
-        json.dump({"configurations": configs}, f, indent=4)
-
-    print("\n" + "=" * 80)
-    print("TUNING RESULTS")
-    print("=" * 80)
-    total_evals = 0
-    for sk, sr in results.items():
-        print(f"\n{sk}:")
-        for lk, r in sr.items():
-            c = r['config']
-            print(f"  {lk}: warps_m={c['warps_m']},warps_n={c['warps_n']},"
-                  f"wtm={c['warp_tile_m_count']},wtn={c['warp_tile_n_count']},"
-                  f"tm={c['thread_tile_m']},tn={c['thread_tile_n']},threads_n={c['threads_n']},"
-                  f"bk={c['block_k']},single_buffer={c['single_buffer']},"
-                  f"swizzle={c['swizzle']}"
-                  f" -> {r['avg_time_ms']:.3f}ms ({r['evaluations']} evals)")
-            total_evals += r['evaluations']
-    n = sum(len(d) for d in results.values()) if results else 0
-    if n:
-        print(f"\nTotal evals: {total_evals}  Avg: {total_evals // n}")
-    print(f"Saved to: {args.output}")
+    results = tuner.tune_all(
+        sizes, layouts, args.budget, existing, args.overwrite,
+        on_cell_done=checkpoint, skip_existing=resumed,
+    )
+    merged = merge_results(base_for_merge, results)
+    write_output_json(args.output, merged)
+    print(f"\nSaved {args.output}")
 
 
 if __name__ == "__main__":
